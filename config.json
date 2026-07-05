@@ -1,0 +1,50 @@
+{
+    "group_ids": "96,89,86,85",
+    "view_mode": "group",
+    "benefit_field_id": "customField3",
+    "benefit_dept_codes": "DAMAC0",
+    "dept_field_id": "customField8",
+    "benefit_targets": {
+        "2026": {
+            "1": 5800000.0,
+            "2": 7060000.0,
+            "3": 17600000.0,
+            "4": 22200000.0,
+            "5": 11760000.0,
+            "6": 4960000.0,
+            "7": 2000000.0,
+            "8": 23000000.0,
+            "9": 27060000.0,
+            "10": 23930000.0,
+            "11": 35000000.0,
+            "12": 72820000.0
+        }
+    },
+    "op_base_url": "http://192.168.72.2/openproject",
+    "op_api_key": "8bf3fdac25a6031ce44da9ae50858077141eb08ce9f39938287c72ba8b9fc2d3",
+    "project_done_threshold": 80.0,
+    "anchor_rule": "latest_due",
+    "dept_to_division": {
+        "DAMA00": "DAMA",
+        "DAMAA0": "DAMA",
+        "DAMAB0": "DAMA",
+        "DAMAC0": "DAMA",
+        "DAMAD0": "DAMA",
+        "DAMAE0": "DAMA",
+        "DAMC0": "DAMC",
+        "DAMCC0": "DAMC",
+        "MAMA00": "DAMA",
+        "MAMAB0": "DAMA",
+        "MAMAD0": "DAMA",
+        "MAMADA": "DAMA",
+        "MAMAE0": "DAMA",
+        "MAMC0": "DAMA",
+        "MAMCC0": "DAMA"
+    },
+    "division_to_center": {
+        "DAMA": "DA",
+        "DAMC": "DA"
+    },
+    "remediation_keywords": "補救,對策,改善,補正,對應措施,矯正,remediation,action",
+    "approval_keywords": "審批,核准,核定,批准,同意,approve,approved,簽核"
+}
