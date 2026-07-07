@@ -1,0 +1,6 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Local config (contains OpenProject URL + API key) — use config.example.json as template
+config.json

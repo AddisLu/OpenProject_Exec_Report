@@ -27,6 +27,11 @@ _DEFAULTS = {
     "benefit_targets": {},     # 每月效益目標 {年(str): {月(str "1".."12"): 數值}}
     "benefit_dept_codes": "",  # 效益統計要納入的部門代碼（逗號分隔），空=不依部門過濾
     "dept_field_id": "customField8",  # 部門代碼自訂欄位 key
+    "manpower_field_id": "",   # 人力節省數值自訂欄位 key（整數），例如 "customField2"
+    "eproject_field_id": "",   # e-project 布林自訂欄位 key，例如 "customField9"
+    "category_field_id": "",   # 專案類別（清單/enum）自訂欄位 key，例如 "customField10"
+    # 排除的專案狀態（code 或 譯名，逗號分隔）——這些狀態的專案不納入任何計算
+    "excluded_project_statuses": "discontinued,已中止,已終止",
     "project_done_threshold": 90,  # 專案視為「完成」的任務結案率門檻（百分比 0-100）
     # ── 治理報表：三層階層 + 稽核關鍵字 ──────────────
     "dept_to_division": {},    # 部→處 對照 {部門名: 處名}
@@ -76,6 +81,33 @@ def get_benefit_dept_codes() -> list:
 def get_dept_field_id() -> str:
     """回傳部門代碼自訂欄位 key（預設 'customField8'）。"""
     return str(get_config("dept_field_id", "customField8")).strip() or "customField8"
+
+
+def get_manpower_field_id() -> str:
+    """回傳人力節省數值自訂欄位 key（例如 'customField2'）。"""
+    return str(get_config("manpower_field_id", "")).strip()
+
+
+def get_eproject_field_id() -> str:
+    """回傳 e-project 布林自訂欄位 key（例如 'customField9'）。"""
+    return str(get_config("eproject_field_id", "")).strip()
+
+
+def get_category_field_id() -> str:
+    """回傳專案類別（清單/enum）自訂欄位 key（例如 'customField10'）。"""
+    return str(get_config("category_field_id", "")).strip()
+
+
+def get_excluded_project_statuses() -> list:
+    """回傳要排除的專案狀態清單（code 或譯名），例如 ['discontinued','已中止']。
+
+    這些狀態的專案（如『已中止/已終止』）不納入任何報表計算，避免資料庫大量
+    已終止專案污染數據。可於 config.json / 環境變數 OP_EXCLUDED_PROJECT_STATUSES 覆蓋。
+    """
+    raw = get_config("excluded_project_statuses", "discontinued,已中止,已終止")
+    if isinstance(raw, (list, tuple)):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    return [s.strip() for s in str(raw or "").split(",") if s.strip()]
 
 
 def get_dept_to_division() -> Dict[str, str]:

@@ -25,7 +25,7 @@ import datetime
 import threading
 import webbrowser
 import concurrent.futures
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import config_mgr
 import op_api
@@ -289,6 +289,9 @@ def build_model(force=False):
     try:
         benefit_field_id = config_mgr.get_benefit_field_id()
         dept_field_id = config_mgr.get_dept_field_id()
+        manpower_field_id = config_mgr.get_manpower_field_id()
+        eproject_field_id = config_mgr.get_eproject_field_id()
+        category_field_id = config_mgr.get_category_field_id()
         dept_to_div = config_mgr.get_dept_to_division()
         div_to_center = config_mgr.get_division_to_center()
         remediation_kw = config_mgr.get_remediation_keywords()
@@ -300,10 +303,19 @@ def build_model(force=False):
         projects = op_api.get_projects()
         proj_by_id = {p.get("id"): p for p in projects}
 
-        # 依專案分組 team 任務
+        # 排除「已中止 / 已終止」等狀態的專案（避免資料庫大量已終止專案污染數據）
+        excl_status = set(config_mgr.get_excluded_project_statuses())
+        excluded_pids = {p.get("id") for p in projects
+                         if (p.get("status_code") in excl_status) or (p.get("status") in excl_status)}
+        meta["excluded_terminated"] = len(excluded_pids)
+
+        # 依專案分組 team 任務（跳過已排除狀態的專案）
         grouped = {}
         for wp in team_wps:
-            grouped.setdefault(wp.get("project_id"), []).append(wp)
+            pid = wp.get("project_id")
+            if pid in excluded_pids:
+                continue
+            grouped.setdefault(pid, []).append(wp)
 
         # ── 第一階段：組裝各專案基礎資料 + 選出 anchor ─────────────
         recs = []
@@ -382,6 +394,11 @@ def build_model(force=False):
             on_time_base = bool(done and comp_date and baseline_due and comp_date <= baseline_due)
             benefit = op_api.get_project_benefit(proj, benefit_field_id) if benefit_field_id else 0.0
             realized = benefit if done else benefit * completion
+            cf = proj.get("custom_fields") or {}
+            manpower = op_api.get_project_benefit(proj, manpower_field_id) if manpower_field_id else 0.0
+            _ev = cf.get(eproject_field_id)
+            eproject = (_ev is True) or (str(_ev).strip().lower() in ("true", "1", "yes", "是"))
+            category = str(cf.get(category_field_id) or "").strip()
             dept = (proj.get("custom_fields") or {}).get(dept_field_id) or "（未標部門）"
             division = dept_to_div.get(dept) or dept  # 未對照時暫以部門名代處別
             center = div_to_center.get(division) or division  # 未對照時暫以處名代中心
@@ -408,6 +425,7 @@ def build_model(force=False):
                 "sched_events": sched_events, "latest_note": latest_note,
                 "remediation": remediation, "approval": approval,
                 "benefit": benefit, "realized": realized, "benefit_notes": ben_notes,
+                "manpower": manpower, "eproject": eproject, "category": category,
             })
     except Exception as e:  # noqa
         err = "{}: {}".format(type(e).__name__, e)
@@ -457,6 +475,9 @@ def _model_to_payload(model):
             "latestNote": p.get("latest_note") or "",
             "remediation": p.get("remediation") or "",
             "benefit": float(p.get("benefit") or 0),
+            "manpower": float(p.get("manpower") or 0),
+            "eproject": bool(p.get("eproject")),
+            "category": p.get("category") or "",
             "created": _iso(p.get("created")) or "",
             "schedEvents": [{
                 "old": ev.get("old", ""), "new": ev.get("new", ""),
@@ -502,43 +523,1411 @@ _HTML = r"""<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>高階治理報表 · 中心 / 處 / 部</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700&family=Noto+Serif+TC:wght@600;700;900&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Noto+Sans+TC:wght@400;500;700&display=swap" rel="stylesheet">
 <style>
-*{box-sizing:border-box}
-html{scroll-behavior:smooth}
-body{margin:0;font-family:"Noto Sans TC","Microsoft JhengHei",sans-serif;background:var(--bg);color:var(--ink);transition:background .35s,color .35s}
-body[data-theme="dark"]{
-  --bg:#0a0e15;--bg2:#0c1120;--pan:#101624;--pan2:#0d1320;--glass:rgba(13,18,32,.82);
-  --bd:rgba(148,163,190,.13);--bd2:rgba(148,163,190,.26);
-  --ink:#e9eef6;--ink2:#c3cddf;--mut:#8494ab;
-  --g:oklch(74% 0.15 158);--gbg:oklch(74% 0.15 158 / .13);
-  --a:oklch(80% 0.13 82);--abg:oklch(80% 0.13 82 / .14);
-  --r:oklch(68% 0.17 24);--rbg:oklch(68% 0.17 24 / .14);
-  --acc:oklch(74% 0.11 250);--accbg:oklch(74% 0.11 250 / .13);
-  --track:rgba(148,163,190,.15);
-  --shadow:0 14px 40px rgba(0,0,0,.4);--shadow-s:0 2px 10px rgba(0,0,0,.28);
+    :root {
+      --bg: #f6f7f9;
+      --panel: #ffffff;
+      --panel-soft: #fbfcfd;
+      --text: #111827;
+      --muted: #6b7280;
+      --faint: #9ca3af;
+      --line: #e6e8ec;
+      --line-strong: #d7dbe2;
+      --blue: #2563eb;
+      --cyan: #0891b2;
+      --green: #0f9f6e;
+      --amber: #b7791f;
+      --red: #dc2626;
+      --purple: #7c3aed;
+      --shadow: 0 18px 46px rgba(15, 23, 42, 0.07);
+      --soft-shadow: 0 8px 24px rgba(15, 23, 42, 0.05);
+      --radius: 8px;
+      --sidebar: 248px;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      min-width: 1180px;
+      color: var(--text);
+      background:
+        linear-gradient(180deg, #ffffff 0, #f7f8fa 360px, var(--bg) 760px);
+      letter-spacing: 0;
+    }
+
+    .shell {
+      display: grid;
+      grid-template-columns: var(--sidebar) minmax(0, 1fr);
+      min-height: 100vh;
+    }
+
+    .sidebar {
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      border-right: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.82);
+      backdrop-filter: blur(18px);
+      padding: 24px 18px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      padding: 0 8px 24px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .mark {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      background:
+        linear-gradient(135deg, #111827 0 48%, #2563eb 48% 72%, #0f9f6e 72%);
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18);
+    }
+
+    .brand strong {
+      display: block;
+      font-size: 14px;
+      line-height: 1.1;
+    }
+
+    .brand span {
+      display: block;
+      margin-top: 3px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .nav {
+      padding: 18px 4px;
+    }
+
+    .nav a {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-height: 36px;
+      padding: 8px 10px;
+      color: #4b5563;
+      text-decoration: none;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 560;
+    }
+
+    .nav a.active {
+      color: #111827;
+      background: #f1f4f8;
+    }
+
+    .nav .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #c3cad5;
+    }
+
+    .nav a.active .dot {
+      background: var(--blue);
+    }
+
+    .main {
+      min-width: 0;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 5;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      min-height: 72px;
+      padding: 0 40px;
+      border-bottom: 1px solid rgba(230, 232, 236, 0.82);
+      background: rgba(255, 255, 255, 0.78);
+      backdrop-filter: blur(18px);
+    }
+
+    .search {
+      display: flex;
+      align-items: center;
+      width: 360px;
+      height: 38px;
+      padding: 0 12px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #fff;
+      color: var(--faint);
+      font-size: 13px;
+    }
+
+    .toolbar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .icon-button,
+    .primary-button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 36px;
+      border-radius: 8px;
+      border: 1px solid var(--line-strong);
+      background: #fff;
+      color: #374151;
+      font-size: 13px;
+      font-weight: 650;
+      cursor: default;
+    }
+
+    .icon-button {
+      width: 36px;
+      font-size: 15px;
+    }
+
+    .primary-button {
+      padding: 0 14px;
+      color: #fff;
+      border-color: #111827;
+      background: #111827;
+    }
+
+    .content {
+      max-width: 1192px;
+      margin: 0 auto;
+      padding: 34px 32px 60px;
+    }
+
+    .hero {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 320px;
+      gap: 32px;
+      align-items: end;
+      margin-bottom: 26px;
+    }
+
+    .eyebrow {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 0 0 10px;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+
+    .pulse {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 0 4px rgba(15, 159, 110, 0.13);
+    }
+
+    h1 {
+      margin: 0;
+      max-width: 820px;
+      font-size: 34px;
+      line-height: 1.12;
+      font-weight: 760;
+      letter-spacing: 0;
+    }
+
+    .hero p {
+      margin: 14px 0 0;
+      max-width: 690px;
+      color: var(--muted);
+      font-size: 15px;
+      line-height: 1.65;
+    }
+
+    .health-strip {
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: #fff;
+      padding: 16px;
+      box-shadow: var(--soft-shadow);
+    }
+
+    .health-strip .score-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 14px;
+    }
+
+    .health-strip strong {
+      font-size: 13px;
+    }
+
+    .score {
+      font-size: 28px;
+      font-weight: 780;
+    }
+
+    .meter {
+      overflow: hidden;
+      height: 8px;
+      border-radius: 999px;
+      background: #eef1f5;
+    }
+
+    .meter span {
+      display: block;
+      height: 100%;
+      border-radius: inherit;
+      background: linear-gradient(90deg, var(--green), var(--cyan), var(--blue));
+    }
+
+    .health-meta {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin-top: 14px;
+    }
+
+    .health-meta div {
+      padding: 9px;
+      border-radius: 8px;
+      background: #f6f8fb;
+    }
+
+    .health-meta b {
+      display: block;
+      font-size: 13px;
+    }
+
+    .health-meta span {
+      color: var(--muted);
+      font-size: 11px;
+    }
+
+    .section {
+      margin-top: 28px;
+      scroll-margin-top: 92px;
+    }
+
+    .section-head {
+      display: flex;
+      align-items: end;
+      justify-content: space-between;
+      margin-bottom: 14px;
+    }
+
+    .section-head h2 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 760;
+      letter-spacing: 0;
+    }
+
+    .section-head p {
+      margin: 5px 0 0;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    .segmented {
+      display: inline-flex;
+      gap: 2px;
+      padding: 3px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #fff;
+    }
+
+    .segmented span {
+      padding: 6px 10px;
+      border-radius: 7px;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 650;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .segmented span.active {
+      color: var(--text);
+      background: #f1f4f8;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .kpi-card,
+    .panel,
+    .attention-card,
+    .activity-list {
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--panel);
+      box-shadow: var(--soft-shadow);
+    }
+
+    .kpi-card {
+      min-height: 150px;
+      padding: 18px;
+    }
+
+    .kpi-label {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .status-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 999px;
+      background: var(--green);
+    }
+
+    .status-dot.warn {
+      background: var(--amber);
+    }
+
+    .status-dot.bad {
+      background: var(--red);
+    }
+
+    .kpi-value {
+      margin-top: 20px;
+      font-size: 33px;
+      line-height: 1;
+      font-weight: 790;
+    }
+
+    .kpi-note {
+      margin-top: 12px;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.45;
+    }
+
+    .mini-bars {
+      display: flex;
+      align-items: end;
+      gap: 4px;
+      height: 28px;
+      margin-top: 16px;
+    }
+
+    .mini-bars span {
+      flex: 1;
+      min-width: 6px;
+      border-radius: 999px 999px 3px 3px;
+      background: #d8dee8;
+    }
+
+    .mini-bars span:nth-child(3),
+    .mini-bars span:nth-child(4),
+    .mini-bars span:nth-child(5) {
+      background: #111827;
+    }
+
+    .portfolio-panel {
+      position: relative;
+      isolation: isolate;
+      padding: 0;
+      overflow-x: auto;
+      overflow-y: hidden;
+      box-shadow: var(--shadow);
+    }
+
+    table {
+      width: 100%;
+      min-width: 1420px;
+      table-layout: fixed;
+      border-collapse: collapse;
+    }
+
+    th {
+      height: 46px;
+      padding: 0 12px;
+      color: #6b7280;
+      background: #fafbfc;
+      border-bottom: 1px solid var(--line);
+      font-size: 11px;
+      text-align: left;
+      text-transform: uppercase;
+      font-weight: 760;
+    }
+
+    td {
+      height: 72px;
+      padding: 0 12px;
+      border-bottom: 1px solid var(--line);
+      font-size: 13px;
+      vertical-align: middle;
+      overflow-wrap: anywhere;
+    }
+
+    tr:last-child td {
+      border-bottom: 0;
+    }
+
+    th:first-child,
+    td:first-child {
+      position: sticky;
+      left: 0;
+      z-index: 4;
+      background: #fff;
+      box-shadow: 1px 0 0 var(--line), 14px 0 24px -22px rgba(15, 23, 42, 0.5);
+    }
+
+    th:first-child {
+      z-index: 5;
+      background: #fafbfc;
+    }
+
+    th:first-child::after,
+    td:first-child::after {
+      content: "";
+      position: absolute;
+      top: 0;
+      right: -18px;
+      width: 18px;
+      height: 100%;
+      pointer-events: none;
+      background: linear-gradient(90deg, #fff 0%, rgba(255, 255, 255, 0));
+    }
+
+    th:first-child::after {
+      background: linear-gradient(90deg, #fafbfc 0%, rgba(250, 251, 252, 0));
+    }
+
+    .project-cell {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .project-logo {
+      display: grid;
+      place-items: center;
+      width: 34px;
+      height: 34px;
+      border-radius: 8px;
+      color: #fff;
+      background: #111827;
+      font-size: 12px;
+      font-weight: 760;
+    }
+
+    .project-cell strong,
+    .owner strong {
+      display: block;
+      font-size: 13px;
+    }
+
+    .project-cell span,
+    .owner span {
+      display: block;
+      margin-top: 3px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 24px;
+      padding: 0 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 720;
+      white-space: nowrap;
+    }
+
+    .pill.green {
+      color: #08724f;
+      background: #e8f7f1;
+    }
+
+    .pill.amber {
+      color: #8a5a12;
+      background: #fbf0d7;
+    }
+
+    .pill.red {
+      color: #b91c1c;
+      background: #fee8e8;
+    }
+
+    .pill.blue {
+      color: #1d4ed8;
+      background: #e8f0ff;
+    }
+
+    .progress-cell {
+      min-width: 120px;
+    }
+
+    .progress-top {
+      display: flex;
+      justify-content: space-between;
+      margin-bottom: 7px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .progress {
+      overflow: hidden;
+      height: 7px;
+      border-radius: 999px;
+      background: #eef1f5;
+    }
+
+    .progress span {
+      display: block;
+      height: 100%;
+      border-radius: inherit;
+      background: #111827;
+    }
+
+    .benefit {
+      font-weight: 760;
+    }
+
+    .benefit.good {
+      color: var(--green);
+    }
+
+    .benefit.mid {
+      color: var(--amber);
+    }
+
+    .benefit.low {
+      color: var(--red);
+    }
+
+    .money {
+      display: block;
+      color: #111827;
+      font-weight: 760;
+      white-space: nowrap;
+    }
+
+    .money-note {
+      display: block;
+      margin-top: 3px;
+      color: var(--muted);
+      font-size: 11px;
+      white-space: nowrap;
+    }
+
+    .continue-score {
+      display: inline-flex;
+      flex-direction: column;
+      justify-content: center;
+      min-width: 76px;
+      min-height: 42px;
+      padding: 6px 9px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: #f8fafc;
+    }
+
+    .continue-score strong {
+      font-size: 16px;
+      line-height: 1;
+    }
+
+    .continue-score span {
+      margin-top: 5px;
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    .continue-score.good {
+      color: #08724f;
+      border-color: #bfe8d7;
+      background: #edf9f4;
+    }
+
+    .continue-score.warn {
+      color: #8a5a12;
+      border-color: #f0d397;
+      background: #fff8e8;
+    }
+
+    .continue-score.bad {
+      color: #b91c1c;
+      border-color: #f7c4c4;
+      background: #fff0f0;
+    }
+
+    .attention-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 14px;
+    }
+
+    .attention-card {
+      min-height: 196px;
+      padding: 16px;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .attention-card::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 3px;
+      background: var(--red);
+    }
+
+    .attention-card.delayed::before {
+      background: var(--amber);
+    }
+
+    .attention-card.low::before {
+      background: var(--purple);
+    }
+
+    .attention-card.blocked::before {
+      background: var(--red);
+    }
+
+    .attention-card h3 {
+      margin: 16px 0 4px;
+      font-size: 15px;
+    }
+
+    .attention-card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.55;
+    }
+
+    .attention-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+      margin-top: 14px;
+    }
+
+    .reason {
+      margin-top: 15px;
+      padding-top: 14px;
+      border-top: 1px solid var(--line);
+      color: #374151;
+      font-size: 12px;
+      line-height: 1.5;
+    }
+
+    .panel {
+      padding: 18px;
+    }
+
+    .panel.portfolio-panel {
+      padding: 0;
+    }
+
+    .quality-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+    }
+
+    .quality-tile {
+      padding: 14px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #fbfcfd;
+    }
+
+    .quality-tile span {
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .quality-tile strong {
+      display: block;
+      margin-top: 12px;
+      font-size: 26px;
+    }
+
+    .sparkline {
+      display: flex;
+      align-items: end;
+      gap: 5px;
+      height: 38px;
+      margin-top: 13px;
+    }
+
+    .sparkline i {
+      flex: 1;
+      min-width: 8px;
+      border-radius: 999px 999px 3px 3px;
+      background: #d9dee7;
+    }
+
+    .sparkline i:nth-child(n+5) {
+      background: #111827;
+    }
+
+    .timeline-panel {
+      padding: 0;
+      overflow: hidden;
+    }
+
+    .timeline-summary {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 16px 18px;
+      border-bottom: 1px solid var(--line);
+      background: #fbfcfd;
+    }
+
+    .timeline-summary strong {
+      display: block;
+      font-size: 13px;
+    }
+
+    .timeline-summary span {
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .timeline-legend {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+
+    .timeline-grid {
+      display: grid;
+      grid-template-columns: 210px repeat(6, 1fr) 86px;
+      position: relative;
+    }
+
+    .time-head,
+    .project-name,
+    .project-date {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--line);
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .time-head {
+      text-align: center;
+      border-left: 1px solid var(--line);
+      background: #fbfcfd;
+    }
+
+    .project-name {
+      color: var(--text);
+      background: #fff;
+    }
+
+    .project-name strong,
+    .project-name span {
+      display: block;
+    }
+
+    .project-name span {
+      margin-top: 4px;
+      color: var(--muted);
+      font-weight: 500;
+    }
+
+    .project-date {
+      text-align: right;
+      background: #fff;
+    }
+
+    .project-track {
+      grid-column: span 6;
+      position: relative;
+      height: 64px;
+      border-left: 1px solid var(--line);
+      border-bottom: 1px solid var(--line);
+      background:
+        linear-gradient(90deg, transparent 0 calc(16.666% - 1px), rgba(17, 24, 39, 0.08) calc(16.666% - 1px) 16.666%, transparent 16.666% calc(33.333% - 1px), rgba(17, 24, 39, 0.08) calc(33.333% - 1px) 33.333%, transparent 33.333% calc(50% - 1px), rgba(17, 24, 39, 0.08) calc(50% - 1px) 50%, transparent 50% calc(66.666% - 1px), rgba(17, 24, 39, 0.08) calc(66.666% - 1px) 66.666%, transparent 66.666% calc(83.333% - 1px), rgba(17, 24, 39, 0.08) calc(83.333% - 1px) 83.333%, transparent 83.333%),
+        #f7f9fb;
+    }
+
+    .overlap-zone {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 50%;
+      width: 31%;
+      border-left: 1px solid rgba(220, 38, 38, 0.18);
+      border-right: 1px solid rgba(220, 38, 38, 0.18);
+      background: rgba(220, 38, 38, 0.055);
+      pointer-events: none;
+    }
+
+    .timebar {
+      position: absolute;
+      top: 20px;
+      height: 24px;
+      border-radius: 7px;
+      background: #111827;
+      box-shadow: 0 8px 18px rgba(17, 24, 39, 0.12);
+    }
+
+    .timebar.done {
+      background: var(--green);
+    }
+
+    .timebar.warn {
+      background: var(--amber);
+    }
+
+    .timebar.bad {
+      background: var(--red);
+    }
+
+    .timebar.recover {
+      background: var(--cyan);
+    }
+
+    .milestone-pin {
+      position: absolute;
+      top: 12px;
+      width: 2px;
+      height: 40px;
+      border-radius: 999px;
+      background: rgba(17, 24, 39, 0.24);
+    }
+
+    .milestone-pin::after {
+      content: "";
+      position: absolute;
+      top: -2px;
+      left: -4px;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #fff;
+      border: 2px solid #111827;
+    }
+
+    .activity-list {
+      overflow: hidden;
+    }
+
+    .activity {
+      display: grid;
+      grid-template-columns: 28px 1fr 82px;
+      gap: 12px;
+      padding: 15px 16px;
+      border-bottom: 1px solid var(--line);
+      align-items: start;
+    }
+
+    .activity:last-child {
+      border-bottom: 0;
+    }
+
+    .activity-icon {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: #eef1f5;
+      position: relative;
+    }
+
+    .activity-icon::after {
+      content: "";
+      position: absolute;
+      inset: 9px;
+      border-radius: 50%;
+      background: #111827;
+    }
+
+    .activity strong {
+      display: block;
+      font-size: 13px;
+    }
+
+    .activity span {
+      display: block;
+      margin-top: 4px;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.45;
+    }
+
+    .activity time {
+      color: var(--faint);
+      font-size: 12px;
+      text-align: right;
+    }
+
+    button {
+      font-family: inherit;
+    }
+
+    .primary-button,
+    .icon-button,
+    .project-row {
+      cursor: pointer;
+    }
+
+    .project-row:hover td {
+      background: #fbfcfd;
+    }
+
+    .project-row:hover td:first-child {
+      background: #fff;
+    }
+
+    .overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 20;
+      display: none;
+      background: rgba(17, 24, 39, 0.28);
+      backdrop-filter: blur(6px);
+    }
+
+    .overlay.open {
+      display: block;
+    }
+
+    .drawer {
+      position: fixed;
+      top: 0;
+      right: 0;
+      z-index: 30;
+      display: flex;
+      flex-direction: column;
+      width: 520px;
+      max-width: calc(100vw - 40px);
+      height: 100vh;
+      background: #fff;
+      border-left: 1px solid var(--line);
+      box-shadow: -24px 0 60px rgba(15, 23, 42, 0.16);
+      transform: translateX(100%);
+      transition: transform 180ms ease;
+    }
+
+    .drawer.open {
+      transform: translateX(0);
+    }
+
+    .drawer-head,
+    .drawer-foot,
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 18px 20px;
+      border-bottom: 1px solid var(--line);
+      background: #fff;
+    }
+
+    .drawer-head h3,
+    .modal-head h3 {
+      margin: 0;
+      font-size: 16px;
+    }
+
+    .drawer-head p {
+      margin: 4px 0 0;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .drawer-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .drawer-body {
+      overflow: auto;
+      padding: 18px 20px 22px;
+    }
+
+    .change-log-view {
+      display: grid;
+      gap: 14px;
+    }
+
+    .change-overview {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+
+    .change-log-list {
+      display: grid;
+      gap: 10px;
+    }
+
+    .change-log-item {
+      display: grid;
+      gap: 8px;
+      padding: 13px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #fff;
+    }
+
+    .change-log-top {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 700;
+    }
+
+    .change-log-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 760;
+    }
+
+    .change-log-item p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.55;
+    }
+
+    .change-log-meta {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      color: var(--muted);
+      font-size: 11px;
+    }
+
+    .change-log-meta strong {
+      color: #374151;
+    }
+
+    .drawer-foot {
+      margin-top: auto;
+      border-top: 1px solid var(--line);
+      border-bottom: 0;
+    }
+
+    .ghost-button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 36px;
+      padding: 0 13px;
+      border-radius: 8px;
+      border: 1px solid var(--line-strong);
+      background: #fff;
+      color: #374151;
+      font-size: 13px;
+      font-weight: 650;
+      cursor: pointer;
+    }
+
+    .close-button {
+      width: 34px;
+      height: 34px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #fff;
+      color: var(--muted);
+      font-size: 18px;
+      cursor: pointer;
+    }
+
+    .form-section {
+      margin-bottom: 22px;
+    }
+
+    .form-section h4 {
+      margin: 0 0 12px;
+      font-size: 13px;
+    }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .field {
+      display: grid;
+      gap: 6px;
+    }
+
+    .field.full {
+      grid-column: 1 / -1;
+    }
+
+    .field label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      width: fit-content;
+      color: #4b5563;
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .help-tip {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 16px;
+      height: 16px;
+      border: 1px solid var(--line-strong);
+      border-radius: 50%;
+      background: #fff;
+      color: var(--muted);
+      font-size: 10px;
+      line-height: 1;
+      font-weight: 800;
+      cursor: help;
+    }
+
+    .help-tip::after {
+      content: attr(data-tooltip);
+      position: absolute;
+      left: 50%;
+      bottom: calc(100% + 8px);
+      z-index: 50;
+      width: max-content;
+      max-width: 260px;
+      padding: 8px 10px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #111827;
+      color: #fff;
+      font-size: 11px;
+      line-height: 1.45;
+      font-weight: 560;
+      box-shadow: 0 12px 28px rgba(15, 23, 42, 0.16);
+      opacity: 0;
+      pointer-events: none;
+      transform: translate(-50%, 4px);
+      transition: opacity 120ms ease, transform 120ms ease;
+      white-space: normal;
+    }
+
+    .help-tip::before {
+      content: "";
+      position: absolute;
+      left: 50%;
+      bottom: calc(100% + 3px);
+      z-index: 51;
+      width: 8px;
+      height: 8px;
+      background: #111827;
+      opacity: 0;
+      pointer-events: none;
+      transform: translate(-50%, 4px) rotate(45deg);
+      transition: opacity 120ms ease, transform 120ms ease;
+    }
+
+    .help-tip:hover::after,
+    .help-tip:hover::before,
+    .help-tip:focus-visible::after,
+    .help-tip:focus-visible::before {
+      opacity: 1;
+      transform: translate(-50%, 0);
+    }
+
+    .help-tip:focus-visible {
+      outline: 2px solid rgba(37, 99, 235, 0.26);
+      outline-offset: 2px;
+    }
+
+    .readonly-metric {
+      min-height: 38px;
+      padding: 9px 10px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #f6f8fb;
+      color: #111827;
+      font-size: 13px;
+      font-weight: 760;
+    }
+
+    .field input,
+    .field select,
+    .field textarea {
+      width: 100%;
+      min-height: 38px;
+      border: 1px solid var(--line-strong);
+      border-radius: 8px;
+      padding: 8px 10px;
+      color: var(--text);
+      background: #fff;
+      font: inherit;
+      font-size: 13px;
+    }
+
+    .field textarea {
+      min-height: 76px;
+      resize: vertical;
+    }
+
+    .decision-summary {
+      display: grid;
+      gap: 10px;
+      padding: 14px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #fbfcfd;
+    }
+
+    .summary-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+
+    .summary-tile {
+      padding: 10px;
+      border-radius: 8px;
+      background: #fff;
+      border: 1px solid var(--line);
+    }
+
+    .summary-tile span {
+      display: block;
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 700;
+    }
+
+    .summary-tile strong {
+      display: block;
+      margin-top: 6px;
+      font-size: 18px;
+    }
+
+    .modal {
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      z-index: 35;
+      display: none;
+      width: 720px;
+      max-width: calc(100vw - 64px);
+      max-height: calc(100vh - 80px);
+      overflow: hidden;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: #fff;
+      box-shadow: var(--shadow);
+      transform: translate(-50%, -50%);
+    }
+
+    .modal.open {
+      display: block;
+    }
+
+    .modal-body {
+      max-height: calc(100vh - 156px);
+      overflow: auto;
+      padding: 20px;
+    }
+
+    .guide-table {
+      width: 100%;
+      min-width: 0;
+      margin: 12px 0 18px;
+    }
+
+    .guide-table td,
+    .guide-table th {
+      height: auto;
+      padding: 10px;
+      position: static;
+      box-shadow: none;
+    }
+
+    .guide-table th::after,
+    .guide-table td::after {
+      content: none;
+    }
+
+    @media (max-width: 1250px) {
+      body {
+        min-width: 1024px;
+      }
+
+      .shell {
+        grid-template-columns: 220px minmax(0, 1fr);
+      }
+
+      .content {
+        padding-left: 24px;
+        padding-right: 24px;
+      }
+
+      .kpi-grid {
+        grid-template-columns: repeat(4, 1fr);
+      }
+
+      .attention-grid {
+        grid-template-columns: repeat(2, 1fr);
+      }
+    }
+
+/* ===== compat aliases: map legacy tokens -> 公版 tokens (so existing inline styles adopt 公版 colors) ===== */
+:root{
+  --bg2:#eceef2;
+  --pan:var(--panel);--pan2:var(--panel-soft);
+  --ink:var(--text);--ink2:var(--muted);--mut:var(--faint);
+  --bd:var(--line);--bd2:var(--line-strong);
+  --acc:var(--blue);--g:var(--green);--a:var(--amber);--r:var(--red);
+  --track:#eceef2;--glass:rgba(255,255,255,.85);--shadow-s:var(--soft-shadow);
+  --gbg:rgba(15,159,110,.10);--abg:rgba(183,121,31,.12);--rbg:rgba(220,38,38,.10);--accbg:rgba(37,99,235,.10);
+  --cellpad:11px;
 }
-body[data-theme="light"]{
-  --bg:#f3f1ec;--bg2:#eeece6;--pan:#ffffff;--pan2:#faf9f6;--glass:rgba(243,241,236,.85);
-  --bd:rgba(28,32,44,.1);--bd2:rgba(28,32,44,.2);
-  --ink:#1a1e28;--ink2:#3c4354;--mut:#707a8c;
-  --g:oklch(55% 0.14 158);--gbg:oklch(55% 0.14 158 / .1);
-  --a:oklch(62% 0.13 75);--abg:oklch(62% 0.13 75 / .12);
-  --r:oklch(54% 0.18 24);--rbg:oklch(54% 0.18 24 / .1);
-  --acc:oklch(52% 0.13 255);--accbg:oklch(52% 0.13 255 / .1);
-  --track:rgba(28,32,44,.09);
-  --shadow:0 14px 40px rgba(24,28,40,.1);--shadow-s:0 2px 10px rgba(24,28,40,.07);
-}
-body{--cellpad:11px}
 body[data-density="compact"]{--cellpad:6px}
+/* keep report chart animations */
 @keyframes riseIn{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
 @keyframes growBar{from{transform:scaleY(0)}to{transform:scaleY(1)}}
 a{color:inherit}
 button{font-family:inherit}
 input{font-family:inherit}
-@media print{ .noprint{display:none !important} body{--bg:#fff} main{padding-top:24px !important} }
+@media print{ .noprint{display:none !important} body{background:#fff !important;min-width:0 !important} main{padding-top:24px !important} }
 </style></head>
-<body data-theme="dark" data-density="comfortable">
+<body data-theme="light" data-density="comfortable">
 <div id="app"></div>
 <script>
 (function(){
@@ -592,6 +1981,12 @@ function decorate(p){
 function computeView(mode){
   var w=periodWindow(mode);
   var all=PROJECTS.map(decorate);
+  // 全域篩選：e-project 勾選 + 專案類別分頁（作用於整份報表所有下游集合）
+  all=all.filter(function(p){
+    if(state.eOnly && !p.eproject) return false;
+    if(state.cats.length && state.cats.indexOf(p.category||"")<0) return false;
+    return true;
+  });
   var inScope=all.filter(function(p){ return inWin(p.dueD,w); });
   var projOk=inScope.filter(function(p){ return p.isOk; });
   var projPaused=inScope.filter(function(p){ return p.isPaused; });
@@ -642,9 +2037,10 @@ function overviewAgg(all,levelKey){
 
 // ---------- 狀態 ----------
 var state={ mode:"year", level:"division", projSt:"all", themeOverride:null,
-  projQuery:"", projShowAll:false, benShowAll:false, benSt:"all", orgFilter:null, _focus:false };
+  projQuery:"", projShowAll:false, benShowAll:false, benSt:"all", orgFilter:null,
+  eOnly:false, cats:[], _focus:false };
 var SECS=["sec-overview","sec-projects","sec-sched","sec-new","sec-benefit"];
-function effTheme(){ return state.themeOverride || "dark"; }
+function effTheme(){ return state.themeOverride || "light"; }
 
 // ---------- 渲染 ----------
 function seg(list,cur){
@@ -655,9 +2051,104 @@ function seg(list,cur){
   });
 }
 
+// 月度圖：目標/實際長條 + 逐月累積折線（預期/實際）。targets 為 null 時只畫實際值。
+// cfg: { title, projects, targets(陣列|null), valOf(p), unit, actColor, expColor }
+function monthlyComboChart(cfg){
+  var real=new Array(12).fill(0);
+  cfg.projects.forEach(function(p){
+    if(p.done && p.compDate && p.compDate.indexOf(String(CUR_YEAR))===0)
+      real[parseInt(p.compDate.slice(5,7),10)-1]+=cfg.valOf(p);
+  });
+  var hasT=!!cfg.targets, T=hasT?cfg.targets:[];
+  var maxV=Math.max.apply(null,(hasT?T:[]).concat(real).concat([1]));
+  var cumR=[],cr=0,i;
+  for(i=0;i<12;i++){ cr+=real[i]; cumR.push(cr); }
+  var cumT=null;
+  if(hasT){ cumT=[]; var ct=0; for(i=0;i<12;i++){ ct+=T[i]; cumT.push(ct); } }
+  var cumMax=Math.max(cumR[11], hasT?cumT[11]:0, 1);
+  var u=cfg.unit||"";
+  // 金額欄位（$）過大時以 M（百萬）/ 億 縮寫；其餘單位（人月）用原值
+  function money(x){
+    if(u==="$"){
+      var a=Math.abs(x);
+      if(a>=1e6) return "$"+(x/1e6).toFixed(1).replace(/\.0$/,"")+"M";
+      if(a>=1e4) return "$"+Math.round(x/1e3)+"K";
+      return "$"+fmtNum(x);
+    }
+    return fmtNum(x)+u;
+  }
+  function xN(k){ return ((k+0.5)/12*100).toFixed(2); }
+  function yN(val){ return ((1-val/cumMax)*100).toFixed(2); }
+  var ptsR=cumR.map(function(v,k){ return xN(k)+","+yN(v); }).join(" ");
+  var ptsT=hasT?cumT.map(function(v,k){ return xN(k)+","+yN(v); }).join(" "):"";
+
+  var h=[];
+  h.push('<div class="panel" style="padding:20px 24px">');
+  // 標題 + 圖例
+  h.push('<div style="display:flex;align-items:baseline;gap:14px;margin-bottom:16px;flex-wrap:wrap"><h2 style="margin:0;font:700 17px \'Inter\',\'Noto Sans TC\',sans-serif">'+esc(cfg.title)+'</h2>');
+  h.push('<div style="display:flex;gap:12px;margin-left:auto;font-size:12px;color:var(--mut);flex-wrap:wrap">');
+  if(hasT) h.push('<span style="display:inline-flex;align-items:center;gap:6px"><span style="width:10px;height:10px;border-radius:3px;background:var(--track);border:1px solid var(--bd2)"></span>目標</span>');
+  h.push('<span style="display:inline-flex;align-items:center;gap:6px"><span style="width:10px;height:10px;border-radius:3px;background:var(--acc)"></span>已實現</span>');
+  if(hasT) h.push('<span style="display:inline-flex;align-items:center;gap:6px"><span style="width:14px;border-top:2px dashed '+cfg.expColor+'"></span>預期累計</span>');
+  h.push('<span style="display:inline-flex;align-items:center;gap:6px"><span style="width:14px;border-top:2px solid '+cfg.actColor+'"></span>實際累計</span>');
+  h.push('</div></div>');
+
+  // 圖體：relative wrapper（右側 52px 留給次軸刻度）
+  h.push('<div style="position:relative;height:150px">');
+  // 次軸格線（跨長條區）+ 右側刻度值
+  [[0,cumMax],[50,cumMax/2],[100,0]].forEach(function(t){
+    h.push('<div style="position:absolute;left:0;right:52px;top:'+t[0]+'%;border-top:1px solid var(--bd);opacity:.4;pointer-events:none"></div>');
+    h.push('<div style="position:absolute;right:0;top:'+t[0]+'%;transform:translateY(-50%);width:48px;text-align:right;font-size:9.5px;color:var(--mut);pointer-events:none">'+money(t[1])+'</div>');
+  });
+  // 長條 grid（12 欄，占滿右軸以外區域）
+  h.push('<div style="position:absolute;inset:0 52px 0 0;display:grid;grid-template-columns:repeat(12,1fr);gap:10px;align-items:end">');
+  for(i=0;i<12;i++){
+    var tH=Math.max(2,Math.round((hasT?T[i]:0)/maxV*100))+"%";
+    var rH=Math.max(real[i]?2:0,Math.round(real[i]/maxV*100))+"%";
+    var tip=(i+1)+" 月"+(hasT?(" 目標 "+money(T[i])+"｜"):" ")+"實際 "+money(real[i])+"｜累積 "+money(cumR[i]);
+    var inner='';
+    if(hasT) inner+='<div style="flex:1;background:var(--track);border:1px solid var(--bd);border-radius:4px 4px 0 0;height:'+tH+';transform-origin:bottom;animation:growBar .7s ease both"></div>';
+    inner+='<div style="flex:1;background:var(--acc);border-radius:4px 4px 0 0;height:'+rH+';transform-origin:bottom;animation:growBar .7s .15s ease both"></div>';
+    h.push('<div style="position:relative;height:150px" title="'+esc(tip)+'"><div style="position:absolute;inset:auto 0 0 0;display:flex;gap:3px;align-items:end;height:100%">'+inner+'</div></div>');
+  }
+  h.push('</div>');
+  // 折線 + 節點：同放在一個「會撐滿」的 box（inset 對 div 有效）；SVG 必須 width/height=100% 才會吃到尺寸
+  h.push('<div style="position:absolute;inset:0 52px 0 0;pointer-events:none;overflow:visible">');
+  h.push('<svg width="100%" height="100%" viewBox="0 0 100 100" preserveAspectRatio="none" style="display:block;overflow:visible">');
+  if(hasT) h.push('<polyline fill="none" stroke="'+cfg.expColor+'" stroke-width="2" stroke-dasharray="4 3" vector-effect="non-scaling-stroke" points="'+ptsT+'"></polyline>');
+  h.push('<polyline fill="none" stroke="'+cfg.actColor+'" stroke-width="2" vector-effect="non-scaling-stroke" points="'+ptsR+'"></polyline>');
+  h.push('</svg>');
+  function nodes(arr,incr,color,above){
+    arr.forEach(function(v,k){
+      var left=xN(k)+'%', top=yN(v)+'%';
+      h.push('<div style="position:absolute;left:'+left+';top:'+top+';width:7px;height:7px;border-radius:50%;background:'+color+';transform:translate(-50%,-50%);box-shadow:0 0 0 2px var(--pan)"></div>');
+      if(k===11 || incr[k]>0)
+        h.push('<div style="position:absolute;left:'+left+';top:'+top+';transform:translate(-50%,'+(above?"-160%":"60%")+');font-size:9px;color:'+color+';white-space:nowrap;font-variant-numeric:tabular-nums">'+money(v)+'</div>');
+    });
+  }
+  if(hasT) nodes(cumT,T,cfg.expColor,true);
+  nodes(cumR,real,cfg.actColor,false);
+  h.push('</div>');
+  h.push('</div>');
+  // 月份標籤
+  h.push('<div style="display:grid;grid-template-columns:repeat(12,1fr);gap:10px;margin-top:8px;padding-right:52px">');
+  for(i=0;i<12;i++){
+    var lc=i===CUR_MONTH?"var(--ink)":"var(--mut)", lw=i===CUR_MONTH?"700":"400";
+    h.push('<div style="text-align:center;font-size:11px;color:'+lc+';font-weight:'+lw+'">'+(i+1)+'月</div>');
+  }
+  h.push('</div>');
+  h.push('</div>');
+  return h.join("");
+}
+
 function render(){
   var dark=effTheme()==="dark";
   document.body.dataset.theme=effTheme();
+
+  // 專案類別分頁（由現有資料的相異類別動態產生）＋ stale 還原
+  var catSet={}; PROJECTS.forEach(function(p){ var c=(p.category||"").trim(); if(c) catSet[c]=1; });
+  var catList=Object.keys(catSet).sort();
+  state.cats=state.cats.filter(function(c){ return catList.indexOf(c)>=0; });  // 移除已消失的類別
 
   var v=computeView(state.mode);
   var C=2*Math.PI*54;
@@ -665,30 +2156,29 @@ function render(){
   var benRate=pct(v.benHit.length,v.benScope.length);
   function dash(r){ return (Math.max(0,Math.min(100,r))/100*C).toFixed(1)+" "+C.toFixed(1); }
 
+  // 省人 / 省錢 圓餅（依專案數；來源 v.all＝全域篩選後、不受期間視窗限制）
+  var pb=[0,0,0,0];  // 0省人only 1省錢only 2兩者 3其他
+  v.all.forEach(function(p){ var m=p.manpower>0, b=p.benefit>0; pb[ m&&b?2 : m?0 : b?1 : 3 ]++; });
+  var pTot=v.all.length;
+  var pSegs=[
+    { label:"省人",      n:pb[0], color:"var(--acc)" },
+    { label:"省錢",      n:pb[1], color:"var(--a)" },
+    { label:"省人+省錢", n:pb[2], color:"var(--g)" },
+    { label:"其他",      n:pb[3], color:"var(--mut)" }
+  ];
+  var pieArcs="", pieCum=0;
+  pSegs.forEach(function(s){
+    if(!s.n || !pTot) return;
+    var len=(s.n/pTot)*C;
+    pieArcs+='<circle cx="64" cy="64" r="54" fill="none" stroke="'+s.color+'" stroke-width="11" stroke-linecap="butt" transform="rotate(-90 64 64)" stroke-dasharray="'+len.toFixed(2)+' '+(C-len).toFixed(2)+'" stroke-dashoffset="'+(-pieCum).toFixed(2)+'" style="transition:stroke-dasharray .9s cubic-bezier(.2,.8,.2,1)"></circle>';
+    pieCum+=len;
+  });
+
   var orgF=state.orgFilter;
   function orgMatch(p){ return !orgF || p[orgF.key]===orgF.name; }
 
   // 各層級卡
   var lvlCards=overviewAgg(v.all,state.level);
-
-  // 月度效益：目標 vs 已實現（完工月認列）
-  var realizedByMonth=new Array(12).fill(0);
-  PROJECTS.forEach(function(p){
-    if(p.done && p.compDate && p.compDate.indexOf(String(CUR_YEAR))===0){
-      realizedByMonth[parseInt(p.compDate.slice(5,7),10)-1]+=p.benefit;
-    }
-  });
-  var maxV=Math.max.apply(null,BT.concat(realizedByMonth).concat([1]));
-  var monthBars=BT.map(function(t,i){
-    return {
-      label:(i+1)+"月",
-      tH:Math.max(2,Math.round(t/maxV*100))+"%",
-      rH:Math.max(realizedByMonth[i]?2:0,Math.round(realizedByMonth[i]/maxV*100))+"%",
-      tip:(i+1)+" 月 目標 $"+fmtNum(t)+"｜已實現 $"+fmtNum(realizedByMonth[i]),
-      lblColor:i===CUR_MONTH?"var(--ink)":"var(--mut)",
-      lblWeight:i===CUR_MONTH?"700":"400",
-    };
-  });
 
   // 各處表現
   var divBars=overviewAgg(v.all,"division").map(function(d){
@@ -720,39 +2210,34 @@ function render(){
   // ===== 組 HTML =====
   var H=[];
 
-  // Header
+  // ===== 公版 shell：sidebar ＋ main(topbar ＋ content) =====
   var modeTabs=seg([["year","年"],["month","月"],["week","週"]],state.mode);
-  H.push('<header class="noprint" style="position:fixed;top:0;left:0;right:0;z-index:30;display:flex;align-items:center;gap:14px 20px;padding:0 28px;height:60px;background:var(--glass);backdrop-filter:blur(14px);border-bottom:1px solid var(--bd)">');
-  H.push('<div style="display:flex;align-items:center;gap:12px">');
-  H.push('<div style="width:34px;height:34px;border-radius:9px;background:var(--ink);color:var(--bg);display:grid;place-items:center;font:900 17px \'Noto Serif TC\',serif">治</div>');
-  H.push('<div><div style="font:700 15.5px/1.2 \'Noto Sans TC\',sans-serif;letter-spacing:.02em">高階治理報表</div><div style="font-size:11px;color:var(--mut);letter-spacing:.04em">中心 · 處 · 部 ｜ 佐證連結 OpenProject</div></div>');
-  H.push('</div>');
-  H.push('<div style="display:flex;align-items:center;gap:10px;margin-left:auto">');
-  H.push('<div style="display:flex;background:var(--pan2);border:1px solid var(--bd);border-radius:10px;padding:3px">');
-  modeTabs.forEach(function(t){
-    H.push('<button data-act="mode" data-val="'+t.val+'" style="border:none;cursor:pointer;padding:6px 16px;border-radius:8px;font:500 13px \'Noto Sans TC\',sans-serif;background:'+t.bg+';color:'+t.fg+';box-shadow:'+t.sh+';transition:all .18s">'+t.label+'</button>');
-  });
-  H.push('</div>');
-  H.push('<button data-act="theme" title="切換深/淺色" style="width:36px;height:36px;border-radius:10px;border:1px solid var(--bd);background:var(--pan2);color:var(--ink2);cursor:pointer;font-size:15px">'+(dark?"☀":"☾")+'</button>');
-  H.push('<a href="/settings" style="height:36px;display:inline-flex;align-items:center;padding:0 14px;border-radius:10px;border:1px solid var(--bd);background:var(--pan2);color:var(--ink2);text-decoration:none;font:500 13px \'Noto Sans TC\',sans-serif">⚙ 設定</a>');
-  H.push('<a href="/refresh" style="height:36px;display:inline-flex;align-items:center;padding:0 14px;border-radius:10px;border:1px solid var(--bd);background:var(--pan2);color:var(--ink2);text-decoration:none;font:500 13px \'Noto Sans TC\',sans-serif">↻ 重新整理</a>');
-  H.push('<button data-act="print" style="height:36px;padding:0 14px;border-radius:10px;border:1px solid var(--bd);background:var(--pan2);color:var(--ink2);cursor:pointer;font:500 13px \'Noto Sans TC\',sans-serif">列印 / PDF</button>');
-  H.push('</div></header>');
-
-  // Nav
   var navDefs=[["sec-overview","總覽",""],["sec-projects","專案",v.inScope.length],
     ["sec-sched","時程異動",v.schedRows.length],["sec-new","新增專案",v.newProjs.length],
     ["sec-benefit","效益",v.benScope.length]];
-  H.push('<nav class="noprint" style="position:fixed;top:61px;left:0;right:0;z-index:29;display:flex;align-items:center;gap:4px;padding:0 24px;height:46px;background:var(--glass);backdrop-filter:blur(14px);border-bottom:1px solid var(--bd)">');
+  H.push('<div class="shell">');
+  H.push('<aside class="sidebar noprint">');
+  H.push('<div class="brand"><div class="mark"></div><div><strong>高階治理報表</strong><span>中心 · 處 · 部 ｜ OpenProject</span></div></div>');
+  H.push('<nav class="nav">');
   navDefs.forEach(function(n){
-    var cnt=n[2]===""?"":String(n[2]);
-    H.push('<a id="navlink-'+n[0]+'" href="#'+n[0]+'" style="padding:7px 15px;border-radius:20px;font:500 13px \'Noto Sans TC\',sans-serif;color:var(--ink2);background:transparent;text-decoration:none;transition:all .18s">'+n[1]+'<span id="navcnt-'+n[0]+'" style="margin-left:6px;font-size:11px;color:var(--mut)">'+cnt+'</span></a>');
+    var cnt=n[2]===""?"":'<span id="navcnt-'+n[0]+'" style="margin-left:auto;font-size:11px;color:var(--faint);font-variant-numeric:tabular-nums">'+n[2]+'</span>';
+    H.push('<a id="navlink-'+n[0]+'" href="#'+n[0]+'"><span class="dot"></span>'+n[1]+cnt+'</a>');
   });
-  H.push('<div style="margin-left:auto;font-size:12px;color:var(--mut);font-variant-numeric:tabular-nums">'+esc(v.window.label)+'</div>');
   H.push('</nav>');
-
-  // Main
-  H.push('<main style="max-width:1320px;margin:0 auto;padding:138px 28px 80px">');
+  H.push('</aside>');
+  H.push('<main class="main">');
+  H.push('<header class="topbar noprint">');
+  H.push('<div class="search">'+esc(v.window.label)+' ｜ 執行摘要</div>');
+  H.push('<div class="toolbar">');
+  H.push('<div class="segmented">');
+  modeTabs.forEach(function(t){ H.push('<span data-act="mode" data-val="'+t.val+'" class="'+(t.val===state.mode?"active":"")+'">'+t.label+'</span>'); });
+  H.push('</div>');
+  H.push('<a class="ghost-button" href="/settings">⚙ 設定</a>');
+  H.push('<a class="ghost-button" href="/refresh">↻ 重新整理</a>');
+  H.push('<button class="ghost-button" data-act="print">列印 / PDF</button>');
+  H.push('</div>');
+  H.push('</header>');
+  H.push('<div class="content">');
 
   // 狀態橫幅（demo / err）
   if(DATA.demo){
@@ -762,82 +2247,93 @@ function render(){
     H.push('<div class="noprint" style="background:var(--rbg);border:1px solid var(--r);color:var(--r);border-radius:12px;padding:12px 16px;margin-bottom:16px;font-size:13px">資料讀取發生問題：'+esc(DATA.err)+'（顯示現有快取 / 部分資料）</div>');
   }
 
+  // ===== 全域篩選：僅 e-project + 專案類別（多選）=====
+  H.push('<div class="noprint" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;margin-bottom:20px">');
+  H.push('<span style="font-size:12px;color:var(--muted);font-weight:700;letter-spacing:.02em">篩選</span>');
+  H.push('<label data-act="toggle" data-val="eOnly" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;user-select:none;padding:6px 11px;border:1px solid '+(state.eOnly?"var(--blue)":"var(--line)")+';border-radius:8px;background:'+(state.eOnly?"var(--accbg)":"#fff")+'"><input type="checkbox" '+(state.eOnly?"checked":"")+' style="pointer-events:none;width:14px;height:14px;accent-color:var(--blue)"><span style="font-size:12.5px;color:var(--text)">僅 e-project</span></label>');
+  if(catList.length){
+    H.push('<span style="width:1px;height:18px;background:var(--line);margin:0 3px"></span>');
+    H.push('<span style="font-size:12px;color:var(--muted)">類別</span>');
+    catList.forEach(function(c){
+      var on=state.cats.indexOf(c)>=0;
+      H.push('<label data-act="cattoggle" data-val="'+esc(c)+'" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;user-select:none;padding:6px 11px;border:1px solid '+(on?"var(--blue)":"var(--line)")+';border-radius:8px;background:'+(on?"var(--accbg)":"#fff")+'"><input type="checkbox" '+(on?"checked":"")+' style="pointer-events:none;width:14px;height:14px;accent-color:var(--blue)"><span style="font-size:12.5px;color:var(--text)">'+esc(c)+'</span></label>');
+    });
+    if(state.cats.length) H.push('<button data-act="catclear" style="border:none;background:none;color:var(--muted);cursor:pointer;font-size:12px;padding:6px 6px;text-decoration:underline">清除</button>');
+  }
+  H.push('</div>');
+
   // ===== 總覽 =====
   H.push('<section id="sec-overview" style="scroll-margin-top:122px;animation:riseIn .5s ease both">');
-  H.push('<div style="display:flex;align-items:baseline;gap:14px;margin:6px 0 18px">');
-  H.push('<h1 style="margin:0;font:900 30px/1.15 \'Noto Serif TC\',serif;letter-spacing:.01em">'+esc(v.window.label)+'<span style="font:600 18px \'Noto Serif TC\',serif;color:var(--mut)">　執行摘要</span></h1>');
-  H.push('<div style="font-size:12px;color:var(--mut);margin-left:auto">產表 '+esc(DATA.generated)+' ｜ 來源 '+esc(BASE||"（未設定）")+' ｜ v'+esc(DATA.version)+'</div>');
+  // ----- Hero：標題 + 健康度 -----
+  var healthPct=Math.round(okRate), benPct=Math.round(benRate);
+  var healthScore=Math.round((okRate+benRate)/2);
+  var scoreTone=healthScore>=80?"var(--green)":healthScore>=50?"var(--amber)":"var(--red)";
+  function _m(x){ return Math.abs(x)>=1e6 ? "$"+(x/1e6).toFixed(1).replace(/\.0$/,"")+"M" : "$"+fmtNum(x); }
+  H.push('<div class="hero">');
+  H.push('<div><p class="eyebrow"><span class="pulse"></span>'+esc(v.window.label)+' ｜ 執行摘要</p>');
+  H.push('<h1 style="margin:0;font-size:22px;font-weight:800;line-height:1.35;max-width:640px">本期應完成 '+v.inScope.length+' 個專案，如期完成率 '+healthPct+'%、效益達標率 '+benPct+'%。</h1>');
+  H.push('<p>產表 '+esc(DATA.generated)+' ｜ 來源 '+esc(BASE||"（未設定）")+' ｜ 已排除已終止專案</p></div>');
+  H.push('<div class="health-strip"><div class="score-row"><strong>整體健康度</strong><div class="score" style="color:'+scoreTone+'">'+healthScore+'</div></div>');
+  H.push('<div class="meter"><span style="width:'+healthScore+'%"></span></div>');
+  H.push('<div class="health-meta"><div><b>'+v.inScope.length+'</b><span>應完成</span></div><div><b>'+v.projOk.length+'</b><span>如期</span></div><div><b>'+(v.projBad.length+v.projPaused.length)+'</b><span>需關注</span></div></div></div>');
   H.push('</div>');
 
-  H.push('<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:16px">');
-  // 專案如期 donut
-  H.push('<div style="background:var(--pan);border:1px solid var(--bd);border-radius:16px;padding:22px 24px;box-shadow:var(--shadow-s);display:flex;align-items:center;gap:22px">');
-  H.push('<div data-act="go" data-sec="sec-projects" data-patch=\'{"projSt":"bad"}\' title="點擊查看未如期專案" style="position:relative;width:128px;height:128px;flex:none;cursor:pointer">');
-  H.push('<svg width="128" height="128" viewBox="0 0 128 128" style="display:block"><circle cx="64" cy="64" r="54" fill="none" stroke="var(--track)" stroke-width="11"></circle><circle cx="64" cy="64" r="54" fill="none" stroke="var(--g)" stroke-width="11" stroke-linecap="round" transform="rotate(-90 64 64)" stroke-dasharray="'+dash(okRate)+'" style="transition:stroke-dasharray .9s cubic-bezier(.2,.8,.2,1)"></circle></svg>');
-  H.push('<div style="position:absolute;inset:0;display:grid;place-content:center;text-align:center"><div style="font:700 26px \'Noto Serif TC\',serif;font-variant-numeric:tabular-nums">'+Math.round(okRate)+'%</div><div style="font-size:10.5px;color:var(--mut)">如期完成率</div></div>');
+  // ----- 高階摘要 KPI -----
+  var okTone=healthPct>=80?"":healthPct>=50?"warn":"bad";
+  var benTone=benPct>=80?"":benPct>=50?"warn":"bad";
+  H.push('<div class="section-head"><div><h2>高階摘要</h2><p>專案如期、效益達成、待關注一覽（已排除已終止專案）。</p></div></div>');
+  H.push('<div class="kpi-grid">');
+  H.push('<article class="kpi-card" data-act="go" data-sec="sec-projects" data-patch=\'{"projSt":"bad"}\' style="cursor:pointer"><div class="kpi-label">如期完成率 <span class="status-dot '+okTone+'"></span></div><div class="kpi-value">'+healthPct+'%</div><div class="kpi-note">本期應完成 '+v.inScope.length+' 個，如期 '+v.projOk.length+' 個、未如期 '+v.projBad.length+' 個。</div></article>');
+  H.push('<article class="kpi-card" data-act="go" data-sec="sec-benefit" data-patch=\'{"benSt":"bad"}\' style="cursor:pointer"><div class="kpi-label">效益達標率 <span class="status-dot '+benTone+'"></span></div><div class="kpi-value">'+benPct+'%</div><div class="kpi-note">'+v.benScope.length+' 個有效益專案，達標 '+v.benHit.length+' 個。</div></article>');
+  H.push('<article class="kpi-card"><div class="kpi-label">承諾效益 <span class="status-dot"></span></div><div class="kpi-value">'+_m(benPromisedT)+'</div><div class="kpi-note">已實現（含進度折算）'+_m(benRealizedT)+'。</div></article>');
+  H.push('<article class="kpi-card" data-act="go" data-sec="sec-projects" data-patch=\'{"projSt":"bad"}\' style="cursor:pointer"><div class="kpi-label">未如期 / 逾期 <span class="status-dot '+(v.projBad.length?"bad":"")+'"></span></div><div class="kpi-value">'+v.projBad.length+'</div><div class="kpi-note">另有 '+v.projPaused.length+' 個暫停待命；未如期案需附說明與補救。</div></article>');
   H.push('</div>');
-  H.push('<div style="display:grid;gap:9px;flex:1">');
-  H.push('<div style="font:500 13px \'Noto Sans TC\',sans-serif;color:var(--mut)">本期應完成專案 <span style="font:700 15px \'Noto Serif TC\',serif;color:var(--ink)">'+v.inScope.length+'</span> 個</div>');
-  var heroStates=[
-    { label:"如期完成", cnt:v.projOk.length, color:"var(--g)", patch:'{"projSt":"ok"}' },
-    { label:"未如期 / 逾期", cnt:v.projBad.length, color:"var(--r)", patch:'{"projSt":"bad"}' },
-    { label:"暫停待命", cnt:v.projPaused.length, color:"var(--a)", patch:'{"projSt":"paused"}' },
-  ];
-  heroStates.forEach(function(h){
-    H.push('<button data-act="go" data-sec="sec-projects" data-patch=\''+h.patch+'\' style="display:flex;align-items:center;gap:9px;background:none;border:none;padding:2px 0;cursor:pointer;text-align:left;font-family:\'Noto Sans TC\',sans-serif"><span style="width:9px;height:9px;border-radius:3px;background:'+h.color+';flex:none"></span><span style="font-size:13px;color:var(--ink2);flex:1;white-space:nowrap">'+h.label+'</span><span style="font:700 15px \'Noto Serif TC\',serif;color:var(--ink)">'+h.cnt+'</span></button>');
+
+  // ----- 專案效益結構（圓餅） + 待關注 -----
+  var alerts=[];
+  if(v.projBad.length) alerts.push({label:"專案未如期 / 逾期",cnt:v.projBad.length,color:"var(--red)",bg:"var(--rbg)",sec:"sec-projects",patch:'{"projSt":"bad"}'});
+  if(v.benMiss.length) alerts.push({label:"效益未達標",cnt:v.benMiss.length,color:"var(--red)",bg:"var(--rbg)",sec:"sec-benefit",patch:'{"benSt":"bad"}'});
+  if(v.projPaused.length) alerts.push({label:"專案暫停待命",cnt:v.projPaused.length,color:"var(--amber)",bg:"var(--abg)",sec:"sec-projects",patch:'{"projSt":"paused"}'});
+  if(v.schedRows.length) alerts.push({label:"時程異動",cnt:v.schedRows.length,color:"var(--amber)",bg:"var(--abg)",sec:"sec-sched",patch:'{}'});
+  H.push('<div style="display:grid;grid-template-columns:1.05fr 1fr;gap:14px;margin-top:14px">');
+  H.push('<div class="panel" style="display:flex;align-items:center;gap:22px">');
+  H.push('<div style="position:relative;width:128px;height:128px;flex:none">');
+  if(pTot){
+    H.push('<svg width="128" height="128" viewBox="0 0 128 128" style="display:block"><circle cx="64" cy="64" r="54" fill="none" stroke="var(--track)" stroke-width="11"></circle>'+pieArcs+'</svg>');
+    H.push('<div style="position:absolute;inset:0;display:grid;place-content:center;text-align:center"><div style="font-size:24px;font-weight:800;font-variant-numeric:tabular-nums">'+pTot+'</div><div style="font-size:10.5px;color:var(--muted)">個專案</div></div>');
+  }else{
+    H.push('<svg width="128" height="128" viewBox="0 0 128 128" style="display:block"><circle cx="64" cy="64" r="54" fill="none" stroke="var(--track)" stroke-width="11"></circle></svg>');
+    H.push('<div style="position:absolute;inset:0;display:grid;place-content:center;text-align:center;font-size:12px;color:var(--muted)">無資料</div>');
+  }
+  H.push('</div>');
+  H.push('<div style="display:grid;gap:8px;flex:1"><div style="font-size:13px;font-weight:700;color:var(--muted);margin-bottom:2px">專案效益結構（省人／省錢）</div>');
+  pSegs.forEach(function(s){
+    H.push('<div style="display:flex;align-items:center;gap:9px"><span style="width:9px;height:9px;border-radius:3px;background:'+s.color+';flex:none"></span><span style="font-size:13px;color:var(--text);flex:1">'+s.label+'</span><span style="font-size:15px;font-weight:750">'+s.n+'</span><span style="font-size:11.5px;color:var(--muted);width:38px;text-align:right">'+Math.round(pct(s.n,pTot))+'%</span></div>');
   });
   H.push('</div></div>');
-
-  // 效益 donut
-  H.push('<div style="background:var(--pan);border:1px solid var(--bd);border-radius:16px;padding:22px 24px;box-shadow:var(--shadow-s);display:flex;align-items:center;gap:22px">');
-  H.push('<div data-act="go" data-sec="sec-benefit" data-patch=\'{"benSt":"bad"}\' title="點擊查看未達標效益" style="position:relative;width:128px;height:128px;flex:none;cursor:pointer">');
-  H.push('<svg width="128" height="128" viewBox="0 0 128 128" style="display:block"><circle cx="64" cy="64" r="54" fill="none" stroke="var(--track)" stroke-width="11"></circle><circle cx="64" cy="64" r="54" fill="none" stroke="var(--acc)" stroke-width="11" stroke-linecap="round" transform="rotate(-90 64 64)" stroke-dasharray="'+dash(benRate)+'" style="transition:stroke-dasharray .9s cubic-bezier(.2,.8,.2,1)"></circle></svg>');
-  H.push('<div style="position:absolute;inset:0;display:grid;place-content:center;text-align:center"><div style="font:700 26px \'Noto Serif TC\',serif;font-variant-numeric:tabular-nums">'+Math.round(benRate)+'%</div><div style="font-size:10.5px;color:var(--mut)">效益達標率</div></div>');
-  H.push('</div>');
-  H.push('<div style="display:grid;gap:10px;flex:1">');
-  H.push('<div><div style="font-size:12px;color:var(--mut)">本期承諾效益</div><div style="font:700 22px \'Noto Serif TC\',serif;font-variant-numeric:tabular-nums">$ '+fmtNum(benPromisedT)+'</div></div>');
-  H.push('<div><div style="font-size:12px;color:var(--mut)">已實現（含進度折算）</div><div style="font:700 22px \'Noto Serif TC\',serif;font-variant-numeric:tabular-nums;color:var(--acc)">$ '+fmtNum(benRealizedT)+'</div></div>');
-  H.push('<div style="display:flex;gap:8px">');
-  H.push('<button data-act="go" data-sec="sec-benefit" data-patch=\'{"benSt":"ok"}\' style="border:1px solid transparent;background:var(--gbg);color:var(--g);border-radius:20px;padding:5px 13px;cursor:pointer;font:700 12px \'Noto Sans TC\',sans-serif">達標 '+v.benHit.length+'</button>');
-  H.push('<button data-act="go" data-sec="sec-benefit" data-patch=\'{"benSt":"bad"}\' style="border:1px solid transparent;background:var(--rbg);color:var(--r);border-radius:20px;padding:5px 13px;cursor:pointer;font:700 12px \'Noto Sans TC\',sans-serif">未達標 '+v.benMiss.length+'</button>');
-  H.push('</div></div></div>');
-
-  // 待關注
-  var alerts=[];
-  if(v.projBad.length) alerts.push({label:"專案未如期 / 逾期",cnt:v.projBad.length,color:"var(--r)",bg:"var(--rbg)",sec:"sec-projects",patch:'{"projSt":"bad"}'});
-  if(v.benMiss.length) alerts.push({label:"效益未達標",cnt:v.benMiss.length,color:"var(--r)",bg:"var(--rbg)",sec:"sec-benefit",patch:'{"benSt":"bad"}'});
-  if(v.projPaused.length) alerts.push({label:"專案暫停待命",cnt:v.projPaused.length,color:"var(--a)",bg:"var(--abg)",sec:"sec-projects",patch:'{"projSt":"paused"}'});
-  if(v.schedRows.length) alerts.push({label:"時程異動",cnt:v.schedRows.length,color:"var(--a)",bg:"var(--abg)",sec:"sec-sched",patch:'{}'});
-  H.push('<div style="background:var(--pan);border:1px solid var(--bd);border-radius:16px;padding:20px 22px;box-shadow:var(--shadow-s)">');
-  H.push('<div style="font:700 13px \'Noto Sans TC\',sans-serif;letter-spacing:.08em;color:var(--mut);margin-bottom:12px">本期待關注</div>');
+  H.push('<div class="panel"><div class="section-head" style="margin-bottom:12px"><div><h2 style="font-size:15px">本期待關注</h2></div></div>');
   if(alerts.length){
     H.push('<div style="display:grid;gap:8px">');
     alerts.forEach(function(al){
-      H.push('<button data-act="go" data-sec="'+al.sec+'" data-patch=\''+al.patch+'\' style="display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:'+al.bg+';border:1px solid transparent;border-radius:10px;padding:9px 13px;cursor:pointer;font-family:\'Noto Sans TC\',sans-serif"><span style="width:8px;height:8px;border-radius:50%;background:'+al.color+';flex:none"></span><span style="font-size:13px;color:var(--ink)">'+al.label+'</span><span style="margin-left:auto;font:700 17px \'Noto Serif TC\',serif;color:'+al.color+'">'+al.cnt+'</span></button>');
+      H.push('<button data-act="go" data-sec="'+al.sec+'" data-patch=\''+al.patch+'\' style="display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:'+al.bg+';border:1px solid transparent;border-radius:8px;padding:10px 13px;cursor:pointer;font-family:inherit"><span style="width:8px;height:8px;border-radius:50%;background:'+al.color+';flex:none"></span><span style="font-size:13px;color:var(--text)">'+al.label+'</span><span style="margin-left:auto;font-size:17px;font-weight:750;color:'+al.color+'">'+al.cnt+'</span></button>');
     });
     H.push('</div>');
-  } else {
-    H.push('<div style="display:grid;place-items:center;gap:8px;padding:18px 0;color:var(--g)"><div style="font:700 20px \'Noto Serif TC\',serif">全數如期 · 效益達標</div><div style="font-size:12px;color:var(--mut)">本期無紅燈項目</div></div>');
+  }else{
+    H.push('<div style="display:grid;place-items:center;gap:6px;padding:22px 0;color:var(--green)"><div style="font-size:18px;font-weight:750">全數如期 · 效益達標</div><div style="font-size:12px;color:var(--muted)">本期無紅燈項目</div></div>');
   }
-  H.push('</div>');
-  H.push('</div>'); // grid
+  H.push('</div></div>');
 
   // 各層級總覽卡
   var lvlTabs=seg([["center","中心"],["division","處"],["dept","部"]],state.level);
-  H.push('<div style="display:flex;align-items:center;gap:12px;margin:26px 0 12px">');
-  H.push('<h2 style="margin:0;font:700 17px \'Noto Serif TC\',serif">各層級表現</h2>');
-  H.push('<div class="noprint" style="display:flex;background:var(--pan2);border:1px solid var(--bd);border-radius:9px;padding:2px">');
-  lvlTabs.forEach(function(t){
-    H.push('<button data-act="level" data-val="'+t.val+'" style="border:none;cursor:pointer;padding:5px 14px;border-radius:7px;font:500 12.5px \'Noto Sans TC\',sans-serif;background:'+t.bg+';color:'+t.fg+';transition:all .18s">'+t.label+'</button>');
-  });
-  H.push('</div>');
-  H.push('<div style="font-size:12px;color:var(--mut)">全部監控專案 '+v.all.length+' 個</div>');
-  H.push('</div>');
+  H.push('<div class="section-head" style="margin-top:28px"><div><h2>各層級表現</h2><p>中心 / 處 / 部 的如期與效益達成（全部監控專案 '+v.all.length+' 個）。</p></div>');
+  H.push('<div class="segmented noprint">');
+  lvlTabs.forEach(function(t){ H.push('<span data-act="level" data-val="'+t.val+'" class="'+(t.val===state.level?"active":"")+'">'+t.label+'</span>'); });
+  H.push('</div></div>');
   H.push('<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px">');
   if(lvlCards.length){
     lvlCards.forEach(function(c){
-      H.push('<div data-act="setorg" data-key="'+esc(state.level)+'" data-name="'+esc(c.name)+'" title="點擊篩選此單位的專案清單" style="background:var(--pan);border:1px solid var(--bd);border-radius:13px;padding:16px 18px;box-shadow:var(--shadow-s);cursor:pointer;transition:border-color .15s,transform .15s">');
-      H.push('<div style="display:flex;align-items:baseline;gap:8px;margin-bottom:10px"><span style="font:700 15px \'Noto Serif TC\',serif">'+esc(c.name)+'</span><span style="font-size:11.5px;color:var(--mut)">'+c.subs+' '+c.subWord+'</span><span style="margin-left:auto;font-size:11px;color:var(--acc)">篩選 →</span></div>');
+      H.push('<div data-act="setorg" data-key="'+esc(state.level)+'" data-name="'+esc(c.name)+'" title="點擊篩選此單位的專案清單" style="background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:16px 18px;box-shadow:var(--soft-shadow);cursor:pointer;transition:border-color .15s,transform .15s">');
+      H.push('<div style="display:flex;align-items:baseline;gap:8px;margin-bottom:10px"><span style="font:700 15px \'Inter\',\'Noto Sans TC\',sans-serif">'+esc(c.name)+'</span><span style="font-size:11.5px;color:var(--mut)">'+c.subs+' '+c.subWord+'</span><span style="margin-left:auto;font-size:11px;color:var(--acc)">篩選 →</span></div>');
       H.push('<div style="display:grid;gap:8px">');
       H.push('<div><div style="display:flex;justify-content:space-between;font-size:12px;color:var(--mut);margin-bottom:4px"><span>如期完成</span><span style="color:var(--ink)">'+c.ontime+'/'+c.n+' · '+Math.round(c.otp)+'%</span></div><div style="height:5px;border-radius:3px;background:var(--track);overflow:hidden"><div style="height:100%;border-radius:3px;background:var(--g);width:'+Math.round(c.otp)+'%"></div></div></div>');
       H.push('<div><div style="display:flex;justify-content:space-between;font-size:12px;color:var(--mut);margin-bottom:4px"><span>效益達標</span><span style="color:var(--ink)">'+c.benhit+'/'+c.ben+' · '+Math.round(c.bp)+'%</span></div><div style="height:5px;border-radius:3px;background:var(--track);overflow:hidden"><div style="height:100%;border-radius:3px;background:var(--acc);width:'+Math.round(c.bp)+'%"></div></div></div>');
@@ -850,21 +2346,14 @@ function render(){
 
   // 月度效益圖 + 各處表現
   H.push('<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,2fr));gap:16px;margin-top:16px">');
-  H.push('<div style="background:var(--pan);border:1px solid var(--bd);border-radius:16px;padding:20px 24px;box-shadow:var(--shadow-s)">');
-  H.push('<div style="display:flex;align-items:baseline;gap:14px;margin-bottom:16px"><h2 style="margin:0;font:700 17px \'Noto Serif TC\',serif">'+CUR_YEAR+' 月度效益 · 目標 vs 已實現</h2><div style="display:flex;gap:14px;margin-left:auto;font-size:12px;color:var(--mut)"><span style="display:inline-flex;align-items:center;gap:6px"><span style="width:10px;height:10px;border-radius:3px;background:var(--track);border:1px solid var(--bd2)"></span>目標</span><span style="display:inline-flex;align-items:center;gap:6px"><span style="width:10px;height:10px;border-radius:3px;background:var(--acc)"></span>已實現</span></div></div>');
-  H.push('<div style="display:grid;grid-template-columns:repeat(12,1fr);gap:10px;align-items:end;height:150px">');
-  monthBars.forEach(function(m){
-    H.push('<div style="display:grid;gap:0;align-content:end;height:150px;position:relative" title="'+esc(m.tip)+'"><div style="position:absolute;inset:auto 0 0 0;display:flex;gap:3px;align-items:end;height:100%"><div style="flex:1;background:var(--track);border:1px solid var(--bd);border-radius:4px 4px 0 0;height:'+m.tH+';transform-origin:bottom;animation:growBar .7s ease both"></div><div style="flex:1;background:var(--acc);border-radius:4px 4px 0 0;height:'+m.rH+';transform-origin:bottom;animation:growBar .7s .15s ease both"></div></div></div>');
-  });
-  H.push('</div>');
-  H.push('<div style="display:grid;grid-template-columns:repeat(12,1fr);gap:10px;margin-top:8px">');
-  monthBars.forEach(function(m){
-    H.push('<div style="text-align:center;font-size:11px;color:'+m.lblColor+';font-weight:'+m.lblWeight+'">'+m.label+'</div>');
-  });
-  H.push('</div></div>');
+  H.push(monthlyComboChart({
+    title:CUR_YEAR+' 月度效益 · 目標 vs 實際（含累積）',
+    projects:v.all, targets:BT, valOf:function(p){ return p.benefit; },
+    unit:"$", actColor:"var(--g)", expColor:"var(--a)"
+  }));
 
-  H.push('<div style="background:var(--pan);border:1px solid var(--bd);border-radius:16px;padding:20px 24px;box-shadow:var(--shadow-s)">');
-  H.push('<h2 style="margin:0 0 14px;font:700 17px \'Noto Serif TC\',serif">各處如期表現</h2>');
+  H.push('<div class="panel" style="padding:20px 24px">');
+  H.push('<div class="section-head" style="margin-bottom:14px"><div><h2 style="font-size:16px">各處如期表現</h2></div></div>');
   H.push('<div style="display:grid;gap:14px">');
   divBars.forEach(function(d){
     H.push('<div data-act="setorg" data-key="division" data-name="'+esc(d.name)+'" title="點擊篩選此處的專案清單" style="cursor:pointer;border-radius:8px;padding:4px 6px;margin:-4px -6px;transition:background .15s"><div style="display:flex;justify-content:space-between;font-size:13px;margin-bottom:5px"><span style="font-weight:500">'+esc(d.name)+'</span><span style="color:var(--mut)">'+d.ontime+'/'+d.n+' 案如期 · <b style="color:var(--ink)">'+d.rate+'%</b></span></div><div style="height:8px;border-radius:4px;background:var(--track);overflow:hidden"><div style="height:100%;border-radius:4px;background:'+d.color+';width:'+d.w+';transition:width .8s ease"></div></div></div>');
@@ -872,87 +2361,79 @@ function render(){
   H.push('</div>');
   H.push('<div style="margin-top:18px;padding-top:14px;border-top:1px solid var(--bd);font-size:12px;color:var(--mut);line-height:1.7">部門＝專案自訂欄位；處別 / 中心依設定檔對照彙總。每一數字皆可回溯 OpenProject 佐證。</div>');
   H.push('</div></div>');
+
+  // 月度人力效益圖（只顯示實際值）
+  H.push('<div style="margin-top:16px">');
+  H.push(monthlyComboChart({
+    title:CUR_YEAR+' 月度人力效益 · 實際（含累積）',
+    projects:v.all, targets:null, valOf:function(p){ return p.manpower; },
+    unit:"人月", actColor:"var(--g)", expColor:null
+  }));
+  H.push('</div>');
   H.push('</section>');
 
   // ===== 專案清單 =====
-  H.push('<section id="sec-projects" style="scroll-margin-top:122px;margin-top:44px">');
-  H.push('<div style="display:flex;align-items:center;gap:14px;margin-bottom:14px;flex-wrap:wrap">');
-  H.push('<h2 style="margin:0;font:700 21px \'Noto Serif TC\',serif">專案如期狀態</h2>');
+  H.push('<section id="sec-projects" class="section" style="scroll-margin-top:92px">');
   var projFilterDefs=[["all","全部",v.inScope.length],["ok","如期完成",v.projOk.length],["bad","未如期 / 逾期",v.projBad.length],["paused","暫停中",v.projPaused.length]];
-  H.push('<div class="noprint" style="display:flex;gap:6px">');
-  projFilterDefs.forEach(function(f){
-    var st=f[0], on=state.projSt===st;
-    var col=st==="ok"?"var(--g)":st==="bad"?"var(--r)":st==="paused"?"var(--a)":"var(--ink)";
-    var bg=on?(st==="ok"?"var(--gbg)":st==="bad"?"var(--rbg)":st==="paused"?"var(--abg)":"var(--accbg)"):"var(--pan)";
-    var fg=on?col:"var(--ink2)", bd=on?col:"var(--bd)";
-    H.push('<button data-act="projst" data-val="'+st+'" style="border:1px solid '+bd+';background:'+bg+';color:'+fg+';border-radius:20px;padding:6px 15px;cursor:pointer;font:500 12.5px \'Noto Sans TC\',sans-serif;transition:all .15s">'+f[1]+' '+f[2]+'</button>');
-  });
+  H.push('<div class="section-head"><div><h2>專案追蹤</h2><p>量體、完成比率、目標完成日與未完成說明／補救（完成日落在 '+esc(v.window.label)+'）。</p></div>');
+  H.push('<div class="toolbar noprint">');
+  H.push('<div class="segmented">');
+  projFilterDefs.forEach(function(f){ H.push('<span data-act="projst" data-val="'+f[0]+'" class="'+(state.projSt===f[0]?"active":"")+'">'+f[1]+' '+f[2]+'</span>'); });
   H.push('</div>');
+  H.push('<input class="search" style="width:210px;color:var(--text)" data-act="query" value="'+esc(state.projQuery)+'" placeholder="搜尋專案 / 部門…">');
+  H.push('</div></div>');
   if(orgF){
     var lvlName={center:"中心",division:"處",dept:"部"}[orgF.key];
-    H.push('<button data-act="clearorg" title="清除單位篩選" style="display:inline-flex;align-items:center;gap:7px;border:1px solid var(--acc);background:var(--accbg);color:var(--acc);border-radius:20px;padding:6px 14px;cursor:pointer;font:700 12.5px \'Noto Sans TC\',sans-serif">📌 '+esc(lvlName+"："+orgF.name)+' <span style="font-size:13px">✕</span></button>');
+    H.push('<div style="margin:-4px 0 12px"><button data-act="clearorg" class="pill blue" style="border:none;cursor:pointer">📌 '+esc(lvlName+"："+orgF.name)+' ✕</button></div>');
   }
-  H.push('<input class="noprint" data-act="query" value="'+esc(state.projQuery)+'" placeholder="搜尋專案 / 部門…" style="margin-left:auto;width:200px;background:var(--pan);color:var(--ink);border:1px solid var(--bd);border-radius:20px;padding:7px 15px;font:400 12.5px \'Noto Sans TC\',sans-serif;outline:none">');
-  H.push('<div style="font-size:12px;color:var(--mut)">完成日落在 '+esc(v.window.label)+' 者</div>');
-  H.push('</div>');
-
-  H.push('<div style="background:var(--pan);border:1px solid var(--bd);border-radius:16px;overflow:hidden;box-shadow:var(--shadow-s)">');
-  H.push('<table style="width:100%;border-collapse:collapse"><thead><tr>');
-  var thBase='text-align:left;font:700 11.5px \'Noto Sans TC\',sans-serif;letter-spacing:.07em;color:var(--mut);border-bottom:1px solid var(--bd);background:var(--pan2)';
-  H.push('<th style="padding:12px 16px 12px 22px;'+thBase+'">專案 / 歸屬</th>');
-  H.push('<th style="padding:12px 16px;'+thBase+';width:170px">完成度</th>');
-  H.push('<th style="padding:12px 16px;'+thBase+';width:190px">基準 → 目前完成日</th>');
-  H.push('<th style="padding:12px 16px;'+thBase+';width:110px">狀態</th>');
-  H.push('<th style="padding:12px 22px 12px 16px;'+thBase+'">說明 / 補救措施 / 佐證</th>');
-  H.push('</tr></thead><tbody>');
+  H.push('<div class="panel portfolio-panel">');
+  H.push('<table style="min-width:1120px">');
+  H.push('<colgroup><col style="width:280px"><col style="width:110px"><col style="width:150px"><col style="width:186px"><col style="width:128px"><col></colgroup>');
+  H.push('<thead><tr><th>專案 / 歸屬</th><th>狀態</th><th>完成度</th><th>基準 → 目前完成日</th><th>效益</th><th>說明 / 補救 / 佐證</th></tr></thead><tbody>');
   if(visible.length){
     visible.forEach(function(p){
-      var pill="進行中",pillBg="var(--accbg)",pillFg="var(--acc)",edge="transparent";
-      if(p.done && p.onTimeCur){ pill="已如期完成"; pillBg="var(--gbg)"; pillFg="var(--g)"; }
-      else if(p.done){ pill="逾期後完成"; pillBg="var(--rbg)"; pillFg="var(--r)"; edge="var(--r)"; }
-      else if(p.overdueOpen){ pill="逾期 "+p.overdueDays+" 天"; pillBg="var(--rbg)"; pillFg="var(--r)"; edge="var(--r)"; }
-      else if(p.isPaused){ pill="暫停中"; pillBg="var(--abg)"; pillFg="var(--a)"; edge="var(--a)"; }
-      else if(p.noTargetDue){ pill="未設完成日"; pillBg="var(--abg)"; pillFg="var(--a)"; edge="var(--a)"; }
+      var pcls="blue", pill="進行中";
+      if(p.done && p.onTimeCur){ pcls="green"; pill="如期完成"; }
+      else if(p.done){ pcls="red"; pill="逾期後完成"; }
+      else if(p.overdueOpen){ pcls="red"; pill="逾期 "+p.overdueDays+" 天"; }
+      else if(p.isPaused){ pcls="amber"; pill="暫停中"; }
+      else if(p.noTargetDue){ pcls="amber"; pill="未設完成日"; }
       var moved=p.baselineDue && p.currentDue && p.baselineDue!==p.currentDue;
       var note=p.latestNote||"—";
       if(p.overdueOpen && !p.latestNote) note="（尚無說明留言）";
       if(p.noTargetDue) note="未完成任務皆未填到期日，請 PM 補上。"+(p.latestNote||"");
-      var compPct=Math.round(p.completion*100)+"%";
-      var barColor=p.done?"var(--g)":p.overdueOpen?"var(--r)":"var(--acc)";
+      var compPct=Math.round(p.completion*100);
+      var barColor=p.done?"var(--green)":p.overdueOpen?"var(--red)":"var(--blue)";
       var dueTxt=p.noTargetDue?"未設定":(moved?ISO(p.baseD)+" → "+ISO(p.dueD):ISO(p.dueD));
-      var dueSub=p.done?"實際完成 "+ISO(p.compD):moved?"時程曾異動，見異動紀錄":p.noTargetDue?"請 PM 補上目標日":"目標完成日";
-      var dueSubColor=(moved && !p.done)?"var(--a)":"var(--mut)";
+      var dueSub=p.done?"實際完成 "+ISO(p.compD):moved?"時程曾異動":p.noTargetDue?"請 PM 補上":"目標完成日";
       var remediation=p.done?"":p.remediation;
-
-      H.push('<tr style="border-left:3px solid '+edge+'">');
-      H.push('<td style="padding:var(--cellpad) 16px var(--cellpad) 22px;border-bottom:1px solid var(--bd);vertical-align:top"><a href="'+esc(p.wpUrl)+'" target="_blank" style="font:500 14px \'Noto Sans TC\',sans-serif;color:var(--ink);text-decoration:none">'+esc(p.name)+'</a><div style="font-size:11.5px;color:var(--mut);margin-top:3px;font-variant-numeric:tabular-nums">'+esc(p.center+" / "+p.division+" / "+p.dept)+'</div></td>');
-      H.push('<td style="padding:var(--cellpad) 16px;border-bottom:1px solid var(--bd);vertical-align:top"><div style="display:flex;align-items:center;gap:10px"><div style="flex:1;height:6px;border-radius:3px;background:var(--track);overflow:hidden"><div style="height:100%;border-radius:3px;background:'+barColor+';width:'+compPct+'"></div></div><span style="font:700 13px \'Noto Serif TC\',serif;font-variant-numeric:tabular-nums;min-width:38px;text-align:right">'+compPct+'</span></div><div style="font-size:11.5px;color:var(--mut);margin-top:3px">'+p.closed+' / '+p.total+' 項任務結案</div></td>');
-      H.push('<td style="padding:var(--cellpad) 16px;border-bottom:1px solid var(--bd);vertical-align:top;font-variant-numeric:tabular-nums"><div style="font-size:13px">'+esc(dueTxt)+'</div><div style="font-size:11.5px;color:'+dueSubColor+';margin-top:3px">'+esc(dueSub)+'</div></td>');
-      H.push('<td style="padding:var(--cellpad) 16px;border-bottom:1px solid var(--bd);vertical-align:top"><span style="display:inline-block;padding:4px 11px;border-radius:20px;font:700 12px \'Noto Sans TC\',sans-serif;background:'+pillBg+';color:'+pillFg+';white-space:nowrap">'+esc(pill)+'</span></td>');
-      var noteCell='<td style="padding:var(--cellpad) 22px var(--cellpad) 16px;border-bottom:1px solid var(--bd);vertical-align:top;font-size:12.5px;line-height:1.65;color:var(--ink2)">';
-      if(p.isPaused && p.paused){
-        var tnames=p.paused.tasks.map(function(t){ return t.subject; }).join("、");
-        noteCell+='<div style="color:var(--a)">⏸ 暫停 '+p.paused.cnt+' 項：'+esc(tnames)+'</div>';
-      }
-      noteCell+='<span>'+esc(note)+'</span>';
-      if(remediation) noteCell+='<div style="margin-top:4px;padding:5px 10px;border-radius:8px;background:var(--abg);color:var(--a);font-size:12px">補救：'+esc(remediation)+'</div>';
-      noteCell+='<div style="margin-top:4px"><a href="'+esc(p.actUrl)+'" target="_blank" style="font-size:11.5px;color:var(--acc);text-decoration:none">佐證 · 專案活動 ↗</a></div></td>';
-      H.push(noteCell);
+      var logo=esc((p.name||"·").replace(/[\s\[\]【】]/g,"").slice(0,2)||"PJ");
+      H.push('<tr class="project-row">');
+      H.push('<td><div class="project-cell"><div class="project-logo">'+logo+'</div><div style="min-width:0"><a href="'+esc(p.wpUrl)+'" target="_blank" style="color:var(--text);text-decoration:none"><strong>'+esc(p.name)+'</strong></a><span>'+esc(p.center+" / "+p.division+" / "+p.dept)+'</span></div></div></td>');
+      H.push('<td><span class="pill '+pcls+'">'+esc(pill)+'</span></td>');
+      H.push('<td class="progress-cell"><div class="progress-top"><span>'+compPct+'%</span><span>'+p.closed+'/'+p.total+' 項</span></div><div class="progress"><span style="width:'+compPct+'%;background:'+barColor+'"></span></div></td>');
+      H.push('<td style="font-variant-numeric:tabular-nums"><div style="font-size:12.5px">'+esc(dueTxt)+'</div><span class="money-note">'+esc(dueSub)+'</span></td>');
+      H.push('<td><span class="money">'+(p.benefit>0?_m(p.benefit):"—")+'</span><span class="money-note">'+(p.done?"已實現":p.benefit>0?"進行中":"—")+'</span></td>');
+      var nc='<td style="white-space:normal;line-height:1.55;color:var(--muted);font-size:12.5px">';
+      if(p.isPaused && p.paused){ nc+='<div style="color:var(--amber);font-weight:650;margin-bottom:3px">⏸ 暫停 '+p.paused.cnt+' 項：'+esc(p.paused.tasks.map(function(t){return t.subject;}).join("、"))+'</div>'; }
+      nc+='<span style="color:var(--text)">'+esc(note)+'</span>';
+      if(remediation) nc+='<div style="margin-top:5px"><span class="pill amber">補救</span> <span>'+esc(remediation)+'</span></div>';
+      nc+='<div style="margin-top:5px"><a href="'+esc(p.actUrl)+'" target="_blank" style="font-size:12px;color:var(--blue);text-decoration:none">佐證 · 專案活動 ↗</a></div></td>';
+      H.push(nc);
       H.push('</tr>');
     });
-  } else {
-    H.push('<tr><td colspan="5" style="padding:28px;text-align:center;color:var(--mut);font-size:13px">本期無符合條件的專案</td></tr>');
+  }else{
+    H.push('<tr><td colspan="6" style="text-align:center;color:var(--muted);height:80px">本期無符合條件的專案</td></tr>');
   }
   H.push('</tbody></table>');
   if(projHasMore){
-    H.push('<button class="noprint" data-act="toggle" data-val="projShowAll" style="display:block;width:100%;border:none;border-top:1px solid var(--bd);background:var(--pan2);color:var(--acc);padding:11px;cursor:pointer;font:500 13px \'Noto Sans TC\',sans-serif">'+(state.projShowAll?"收合 ▴":"顯示全部 "+visibleAll.length+" 個專案 ▾")+'</button>');
+    H.push('<button class="noprint" data-act="toggle" data-val="projShowAll" style="display:block;width:100%;border:none;border-top:1px solid var(--line);background:#fafbfc;color:var(--blue);padding:11px;cursor:pointer;font-size:13px;font-weight:600">'+(state.projShowAll?"收合 ▴":"顯示全部 "+visibleAll.length+" 個專案 ▾")+'</button>');
   }
   H.push('</div></section>');
 
   // ===== 時程異動 =====
-  H.push('<section id="sec-sched" style="scroll-margin-top:122px;margin-top:44px">');
-  H.push('<h2 style="margin:0 0 4px;font:700 21px \'Noto Serif TC\',serif">時程異動紀錄 <span style="font:600 14px \'Noto Serif TC\',serif;color:var(--mut)">· 本期 '+v.schedRows.length+' 筆</span></h2>');
-  H.push('<div style="font-size:12.5px;color:var(--mut);margin-bottom:16px">每一筆異動皆載明異動人與依據，點擊可回 OpenProject 原始留言。</div>');
+  H.push('<section id="sec-sched" class="section" style="scroll-margin-top:92px">');
+  H.push('<div class="section-head"><div><h2>時程異動 · 變動管理</h2><p>本期 '+v.schedRows.length+' 筆；每筆載明異動人與依據（誰 commit、依據什麼），可點擊回 OpenProject 原始留言。</p></div></div>');
   if(v.schedRows.length){
     H.push('<div style="display:grid;gap:0;border-left:2px solid var(--bd);margin-left:6px">');
     v.schedRows.forEach(function(row){
@@ -962,56 +2443,44 @@ function render(){
       var delta=days?(days>0?"+"+days+" 天":days+" 天"):"";
       var deltaColor=days>0?"var(--r)":"var(--g)";
       H.push('<div style="position:relative;padding:0 0 22px 26px"><span style="position:absolute;left:-6px;top:4px;width:10px;height:10px;border-radius:50%;background:var(--a);box-shadow:0 0 0 4px var(--abg)"></span>');
-      H.push('<div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font:700 12.5px \'Noto Serif TC\',serif;font-variant-numeric:tabular-nums;color:var(--mut)">'+esc(ev.at)+'</span><a href="'+esc(p.wpUrl)+'" target="_blank" style="font:500 14px \'Noto Sans TC\',sans-serif;color:var(--ink);text-decoration:none">'+esc(p.name)+'</a><span style="font-size:12px;color:var(--mut)">'+esc(p.center+" / "+p.division+" / "+p.dept)+'</span></div>');
+      H.push('<div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font:700 12.5px \'Inter\',\'Noto Sans TC\',sans-serif;font-variant-numeric:tabular-nums;color:var(--mut)">'+esc(ev.at)+'</span><a href="'+esc(p.wpUrl)+'" target="_blank" style="font:500 14px \'Noto Sans TC\',sans-serif;color:var(--ink);text-decoration:none">'+esc(p.name)+'</a><span style="font-size:12px;color:var(--mut)">'+esc(p.center+" / "+p.division+" / "+p.dept)+'</span></div>');
       H.push('<div style="margin-top:6px;display:inline-flex;align-items:center;gap:8px;background:var(--pan);border:1px solid var(--bd);border-radius:9px;padding:6px 13px;font-variant-numeric:tabular-nums;font-size:13px"><span style="color:var(--mut);text-decoration:line-through">'+esc(ev.old||"（首次設定）")+'</span><span style="color:var(--a)">→</span><span style="font-weight:700">'+esc(ev.new)+'</span><span style="color:'+deltaColor+';font-size:12px">'+esc(delta)+'</span></div>');
       H.push('<div style="margin-top:6px;font-size:12.5px;color:var(--ink2)">'+esc(ev.user)+' 異動 ｜ 依據：<a href="'+esc(p.actUrl)+'" target="_blank" style="color:var(--acc);text-decoration:none">'+esc(ev.comment||"—")+' ↗</a></div>');
       H.push('</div>');
     });
     H.push('</div>');
   } else {
-    H.push('<div style="background:var(--pan);border:1px dashed var(--bd2);border-radius:13px;padding:22px;text-align:center;color:var(--mut);font-size:13px">本期無時程異動</div>');
+    H.push('<div style="background:var(--pan);border:1px dashed var(--bd2);border-radius:8px;padding:22px;text-align:center;color:var(--mut);font-size:13px">本期無時程異動</div>');
   }
   H.push('</section>');
 
   // ===== 新增專案 =====
-  H.push('<section id="sec-new" style="scroll-margin-top:122px;margin-top:44px">');
-  H.push('<h2 style="margin:0 0 14px;font:700 21px \'Noto Serif TC\',serif">新增專案 <span style="font:600 14px \'Noto Serif TC\',serif;color:var(--mut)">· 本期 '+v.newProjs.length+' 筆 · 含審批流程</span></h2>');
+  H.push('<section id="sec-new" class="section" style="scroll-margin-top:92px">');
+  H.push('<div class="section-head"><div><h2>新增專案 · 審批流程</h2><p>本期 '+v.newProjs.length+' 筆；每案含建立紀錄、說明與審批狀態。</p></div></div>');
   if(v.newProjs.length){
     H.push('<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:12px">');
     v.newProjs.forEach(function(p){
       var ap=p.approval, ok=ap.status==="已審批";
       var apLine=ok?(esc(ap.user)+" 於 "+esc(ap.at)+" 核准"+(ap.note?"："+esc(ap.note):"")):("尚待審批（journal 未偵測到核准關鍵字）"+(p.latestNote?"｜"+esc(p.latestNote):""));
-      H.push('<div style="background:var(--pan);border:1px solid var(--bd);border-radius:13px;padding:16px 18px;box-shadow:var(--shadow-s)"><div style="display:flex;align-items:center;gap:10px;margin-bottom:8px"><a href="'+esc(p.projUrl)+'" target="_blank" style="font:700 14.5px \'Noto Sans TC\',sans-serif;color:var(--ink);text-decoration:none">'+esc(p.name)+'</a><span style="margin-left:auto;padding:3px 10px;border-radius:20px;font:700 11.5px \'Noto Sans TC\',sans-serif;background:'+(ok?"var(--gbg)":"var(--abg)")+';color:'+(ok?"var(--g)":"var(--a)")+'">'+esc(ap.status)+'</span></div><div style="font-size:12px;color:var(--mut);margin-bottom:8px;font-variant-numeric:tabular-nums">'+esc(p.center+" / "+p.division+" / "+p.dept)+' ｜ 建立 '+esc(p.created||"—")+'</div><div style="font-size:12.5px;color:var(--ink2);line-height:1.6">'+apLine+'</div><div style="margin-top:6px"><a href="'+esc(p.actUrl)+'" target="_blank" style="font-size:11.5px;color:var(--acc);text-decoration:none">佐證 · 專案活動 ↗</a></div></div>');
+      H.push('<div style="background:var(--pan);border:1px solid var(--bd);border-radius:8px;padding:16px 18px;box-shadow:var(--shadow-s)"><div style="display:flex;align-items:center;gap:10px;margin-bottom:8px"><a href="'+esc(p.projUrl)+'" target="_blank" style="font:700 14.5px \'Noto Sans TC\',sans-serif;color:var(--ink);text-decoration:none">'+esc(p.name)+'</a><span class="pill '+(ok?"green":"amber")+'" style="margin-left:auto">'+esc(ap.status)+'</span></div><div style="font-size:12px;color:var(--mut);margin-bottom:8px;font-variant-numeric:tabular-nums">'+esc(p.center+" / "+p.division+" / "+p.dept)+' ｜ 建立 '+esc(p.created||"—")+'</div><div style="font-size:12.5px;color:var(--ink2);line-height:1.6">'+apLine+'</div><div style="margin-top:6px"><a href="'+esc(p.actUrl)+'" target="_blank" style="font-size:11.5px;color:var(--acc);text-decoration:none">佐證 · 專案活動 ↗</a></div></div>');
     });
     H.push('</div>');
   } else {
-    H.push('<div style="background:var(--pan);border:1px dashed var(--bd2);border-radius:13px;padding:22px;text-align:center;color:var(--mut);font-size:13px">本期無新增專案</div>');
+    H.push('<div style="background:var(--pan);border:1px dashed var(--bd2);border-radius:8px;padding:22px;text-align:center;color:var(--mut);font-size:13px">本期無新增專案</div>');
   }
   H.push('</section>');
 
   // ===== 效益 =====
-  H.push('<section id="sec-benefit" style="scroll-margin-top:122px;margin-top:44px">');
-  H.push('<div style="display:flex;align-items:center;gap:14px;margin-bottom:14px;flex-wrap:wrap">');
-  H.push('<h2 style="margin:0;font:700 21px \'Noto Serif TC\',serif">效益達標狀態</h2>');
+  H.push('<section id="sec-benefit" class="section" style="scroll-margin-top:92px">');
+  H.push('<div class="section-head"><div><h2>效益追蹤</h2><p>量體、達成比率與未達標說明／補救（本期 '+v.benScope.length+' 案設有效益）。</p></div>');
   var benFilterDefs=[["all","全部",v.benRows.length],["ok","達標",v.benHit.length],["bad","未達標",v.benMiss.length]];
-  H.push('<div class="noprint" style="display:flex;gap:6px">');
-  benFilterDefs.forEach(function(f){
-    var st=f[0], on=state.benSt===st;
-    var col=st==="ok"?"var(--g)":st==="bad"?"var(--r)":"var(--ink)";
-    var bg=on?(st==="ok"?"var(--gbg)":st==="bad"?"var(--rbg)":"var(--accbg)"):"var(--pan)";
-    var fg=on?col:"var(--ink2)", bd=on?col:"var(--bd)";
-    H.push('<button data-act="benst" data-val="'+st+'" style="border:1px solid '+bd+';background:'+bg+';color:'+fg+';border-radius:20px;padding:6px 15px;cursor:pointer;font:500 12.5px \'Noto Sans TC\',sans-serif;transition:all .15s">'+f[1]+' '+f[2]+'</button>');
-  });
-  H.push('</div>');
-  if(orgF){
-    var lvlName2={center:"中心",division:"處",dept:"部"}[orgF.key];
-    H.push('<button data-act="clearorg" title="清除單位篩選" style="display:inline-flex;align-items:center;gap:7px;border:1px solid var(--acc);background:var(--accbg);color:var(--acc);border-radius:20px;padding:6px 14px;cursor:pointer;font:700 12.5px \'Noto Sans TC\',sans-serif">📌 '+esc(lvlName2+"："+orgF.name)+' <span style="font-size:13px">✕</span></button>');
-  }
-  H.push('<div style="margin-left:auto;font-size:12px;color:var(--mut)">本期 '+v.benScope.length+' 案設有效益</div>');
-  H.push('</div>');
+  H.push('<div class="segmented noprint">');
+  benFilterDefs.forEach(function(f){ H.push('<span data-act="benst" data-val="'+f[0]+'" class="'+(state.benSt===f[0]?"active":"")+'">'+f[1]+' '+f[2]+'</span>'); });
+  H.push('</div></div>');
 
-  H.push('<div style="background:var(--pan);border:1px solid var(--bd);border-radius:16px;overflow:hidden;box-shadow:var(--shadow-s)">');
-  H.push('<table style="width:100%;border-collapse:collapse"><thead><tr>');
+  var thBase='text-align:left;font:700 11.5px \'Inter\',\'Noto Sans TC\',sans-serif;letter-spacing:.05em;color:var(--muted);border-bottom:1px solid var(--line);background:#fafbfc';
+  H.push('<div class="panel" style="padding:0;overflow:hidden">');
+  H.push('<table style="width:100%;border-collapse:collapse;min-width:0"><thead><tr>');
   H.push('<th style="padding:12px 16px 12px 22px;'+thBase+'">專案 / 歸屬</th>');
   H.push('<th style="padding:12px 16px;text-align:right;font:700 11.5px \'Noto Sans TC\',sans-serif;letter-spacing:.07em;color:var(--mut);border-bottom:1px solid var(--bd);background:var(--pan2);width:140px">承諾效益</th>');
   H.push('<th style="padding:12px 16px;text-align:right;font:700 11.5px \'Noto Sans TC\',sans-serif;letter-spacing:.07em;color:var(--mut);border-bottom:1px solid var(--bd);background:var(--pan2);width:140px">已實現</th>');
@@ -1028,9 +2497,9 @@ function render(){
       var remediation=p.done?"":p.remediation;
       H.push('<tr style="border-left:3px solid '+edge+'">');
       H.push('<td style="padding:var(--cellpad) 16px var(--cellpad) 22px;border-bottom:1px solid var(--bd)"><a href="'+esc(p.projUrl)+'" target="_blank" style="font:500 14px \'Noto Sans TC\',sans-serif;color:var(--ink);text-decoration:none">'+esc(p.name)+'</a><div style="font-size:11.5px;color:var(--mut);margin-top:3px">'+esc(p.center+" / "+p.division+" / "+p.dept)+'</div></td>');
-      H.push('<td style="padding:var(--cellpad) 16px;border-bottom:1px solid var(--bd);text-align:right;font:500 13.5px \'Noto Serif TC\',serif;font-variant-numeric:tabular-nums">$ '+fmtNum(p.benefit)+'</td>');
-      H.push('<td style="padding:var(--cellpad) 16px;border-bottom:1px solid var(--bd);text-align:right;font:700 13.5px \'Noto Serif TC\',serif;font-variant-numeric:tabular-nums;color:'+realColor+'">$ '+fmtNum(p.realized)+'</td>');
-      H.push('<td style="padding:var(--cellpad) 16px;border-bottom:1px solid var(--bd)"><div style="display:flex;align-items:center;gap:10px"><div style="flex:1;height:6px;border-radius:3px;background:var(--track);overflow:hidden"><div style="height:100%;border-radius:3px;background:'+barColor+';width:'+Math.min(100,rate)+'%"></div></div><span style="font:700 13px \'Noto Serif TC\',serif;font-variant-numeric:tabular-nums;min-width:38px;text-align:right">'+rate+'%</span></div></td>');
+      H.push('<td style="padding:var(--cellpad) 16px;border-bottom:1px solid var(--bd);text-align:right;font:500 13.5px \'Inter\',\'Noto Sans TC\',sans-serif;font-variant-numeric:tabular-nums">$ '+fmtNum(p.benefit)+'</td>');
+      H.push('<td style="padding:var(--cellpad) 16px;border-bottom:1px solid var(--bd);text-align:right;font:700 13.5px \'Inter\',\'Noto Sans TC\',sans-serif;font-variant-numeric:tabular-nums;color:'+realColor+'">$ '+fmtNum(p.realized)+'</td>');
+      H.push('<td style="padding:var(--cellpad) 16px;border-bottom:1px solid var(--bd)"><div style="display:flex;align-items:center;gap:10px"><div style="flex:1;height:6px;border-radius:3px;background:var(--track);overflow:hidden"><div style="height:100%;border-radius:3px;background:'+barColor+';width:'+Math.min(100,rate)+'%"></div></div><span style="font:700 13px \'Inter\',\'Noto Sans TC\',sans-serif;font-variant-numeric:tabular-nums;min-width:38px;text-align:right">'+rate+'%</span></div></td>');
       var bnote='<td style="padding:var(--cellpad) 22px var(--cellpad) 16px;border-bottom:1px solid var(--bd);font-size:12.5px;line-height:1.65;color:var(--ink2)"><span>'+esc(note)+'</span>';
       if(remediation) bnote+='<div style="margin-top:4px;padding:5px 10px;border-radius:8px;background:var(--abg);color:var(--a);font-size:12px">補救：'+esc(remediation)+'</div>';
       bnote+='<div style="margin-top:4px"><a href="'+esc(p.actUrl)+'" target="_blank" style="font-size:11.5px;color:var(--acc);text-decoration:none">佐證 · 專案活動 ↗</a></div></td>';
@@ -1047,24 +2516,23 @@ function render(){
   H.push('</div>');
 
   // 效益異動紀錄
-  H.push('<h3 style="margin:26px 0 4px;font:700 16px \'Noto Serif TC\',serif">效益異動紀錄 <span style="font:600 13px \'Noto Serif TC\',serif;color:var(--mut)">· 本期 '+v.benNoteRows.length+' 筆</span></h3>');
-  H.push('<div style="font-size:12px;color:var(--mut);margin-bottom:12px">效益為專案層欄位，數值異動由 PM 於 OpenProject 留言登記；以下為含「效益」關鍵字之佐證。</div>');
+  H.push('<div class="section-head" style="margin-top:24px"><div><h2 style="font-size:16px">效益異動紀錄 · 變動管理</h2><p>本期 '+v.benNoteRows.length+' 筆；效益數值異動由 PM 於 OpenProject 留言登記（含「效益」關鍵字之佐證）。</p></div></div>');
   if(v.benNoteRows.length){
     H.push('<div style="display:grid;gap:8px">');
     v.benNoteRows.forEach(function(row){
       var p=row.p, n=row.n;
-      H.push('<div style="display:flex;align-items:baseline;gap:14px;background:var(--pan);border:1px solid var(--bd);border-radius:11px;padding:11px 16px;flex-wrap:wrap"><span style="font:700 12.5px \'Noto Serif TC\',serif;font-variant-numeric:tabular-nums;color:var(--mut)">'+esc(n.at)+'</span><a href="'+esc(p.projUrl)+'" target="_blank" style="font:500 13.5px \'Noto Sans TC\',sans-serif;color:var(--ink);text-decoration:none">'+esc(p.name)+'</a><span style="font-size:12px;color:var(--mut)">'+esc(n.user)+' 登記</span><a href="'+esc(p.actUrl)+'" target="_blank" style="font-size:12.5px;color:var(--ink2);text-decoration:none;flex:1;min-width:220px">'+esc(n.text||"—")+' ↗</a></div>');
+      H.push('<div style="display:flex;align-items:baseline;gap:14px;background:var(--pan);border:1px solid var(--bd);border-radius:11px;padding:11px 16px;flex-wrap:wrap"><span style="font:700 12.5px \'Inter\',\'Noto Sans TC\',sans-serif;font-variant-numeric:tabular-nums;color:var(--mut)">'+esc(n.at)+'</span><a href="'+esc(p.projUrl)+'" target="_blank" style="font:500 13.5px \'Noto Sans TC\',sans-serif;color:var(--ink);text-decoration:none">'+esc(p.name)+'</a><span style="font-size:12px;color:var(--mut)">'+esc(n.user)+' 登記</span><a href="'+esc(p.actUrl)+'" target="_blank" style="font-size:12.5px;color:var(--ink2);text-decoration:none;flex:1;min-width:220px">'+esc(n.text||"—")+' ↗</a></div>');
     });
     H.push('</div>');
   } else {
-    H.push('<div style="background:var(--pan);border:1px dashed var(--bd2);border-radius:13px;padding:22px;text-align:center;color:var(--mut);font-size:13px">本期無效益相關異動留言</div>');
+    H.push('<div style="background:var(--pan);border:1px dashed var(--bd2);border-radius:8px;padding:22px;text-align:center;color:var(--mut);font-size:13px">本期無效益相關異動留言</div>');
   }
   H.push('</section>');
 
   // Footer
   H.push('<footer style="margin-top:56px;padding-top:20px;border-top:1px solid var(--bd);font-size:11.5px;color:var(--mut);line-height:1.9;text-align:center">本報表所有專案 / 任務 / 異動事件均可點擊連回 OpenProject 佐證。口徑：部門＝專案自訂欄位；處別＝設定檔 dept_to_division 對照；中心＝設定檔 division_to_center 對照。<br>基準完成日取自任務時程異動紀錄之最初值；補救措施 / 審批狀態目前以 journal 關鍵字偵測（正式版接自訂欄位）。</footer>');
 
-  H.push('</main>');
+  H.push('</div></main></div>');
 
   var app=document.getElementById("app");
   app.innerHTML=H.join("");
@@ -1086,12 +2554,7 @@ function updateNavActive(){
   }
   SECS.forEach(function(id){
     var a=document.getElementById("navlink-"+id);
-    if(!a) return;
-    var on=id===cur;
-    a.style.background=on?"var(--ink)":"transparent";
-    a.style.color=on?"var(--bg)":"var(--ink2)";
-    var c=document.getElementById("navcnt-"+id);
-    if(c) c.style.color=on?"var(--bg)":"var(--mut)";
+    if(a) a.className=(id===cur)?"active":"";
   });
 }
 
@@ -1114,6 +2577,8 @@ app.addEventListener("click", function(e){
   else if(act==="print"){ window.print(); }
   else if(act==="projst"){ apply({projSt:el.getAttribute("data-val")}); }
   else if(act==="benst"){ apply({benSt:el.getAttribute("data-val")}); }
+  else if(act==="cattoggle"){ var c=el.getAttribute("data-val"); var arr=state.cats.slice(); var k=arr.indexOf(c); if(k>=0)arr.splice(k,1); else arr.push(c); apply({cats:arr}); }
+  else if(act==="catclear"){ apply({cats:[]}); }
   else if(act==="clearorg"){ apply({orgFilter:null}); }
   else if(act==="toggle"){ var k=el.getAttribute("data-val"); var pt={}; pt[k]=!state[k]; apply(pt); }
   else if(act==="go"){
@@ -1212,6 +2677,14 @@ a{{color:#7db3ff;text-decoration:none}}
     <div class="grid2">
       <div><label>部門代碼欄位（例 customField8）</label><input name="dept_field_id" value="{deptf}"></div>
       <div><label>效益數值欄位（例 customField3）</label><input name="benf_field_id_display" value="{benf}" disabled style="opacity:.6"><input name="benefit_field_id" type="hidden" value="{benf}"></div>
+    </div>
+    <div class="grid2">
+      <div><label>人力節省欄位（整數，例 customField2）</label><input name="manpower_field_id" value="{manpf}"></div>
+      <div><label>e-project 欄位（布林，例 customField9）</label><input name="eproject_field_id" value="{eprojf}"></div>
+    </div>
+    <div class="grid2">
+      <div><label>專案類別欄位（清單，例 customField10）</label><input name="category_field_id" value="{catf}"></div>
+      <div></div>
     </div>
   </div>
 
@@ -1320,6 +2793,9 @@ def render_settings(saved=False):
         gids=val("group_ids"),
         deptf=val("dept_field_id"),
         benf=val("benefit_field_id"),
+        manpf=val("manpower_field_id"),
+        eprojf=val("eproject_field_id"),
+        catf=val("category_field_id"),
         thr=val("project_done_threshold"),
         remk=val("remediation_keywords"),
         appk=val("approval_keywords"),
@@ -1346,6 +2822,9 @@ def _apply_settings(form):
         "group_ids": g("group_ids").strip(),
         "dept_field_id": g("dept_field_id").strip() or "customField8",
         "benefit_field_id": g("benefit_field_id").strip(),
+        "manpower_field_id": g("manpower_field_id").strip(),
+        "eproject_field_id": g("eproject_field_id").strip(),
+        "category_field_id": g("category_field_id").strip(),
         "project_done_threshold": _to_float(g("project_done_threshold"), 80.0),
         "remediation_keywords": g("remediation_keywords").strip(),
         "approval_keywords": g("approval_keywords").strip(),
@@ -1458,7 +2937,9 @@ def main():
             "http://localhost:{}".format(SERVER_PORT))).start()
     except Exception:
         pass
-    srv = HTTPServer(("0.0.0.0", SERVER_PORT), Handler)
+    # ThreadingHTTPServer：每個請求獨立執行緒，避免建模期間單執行緒被大量並發請求
+    # （瀏覽器 2 秒自動重整 + 多個分頁）塞爆 accept backlog 而卡住不回應。
+    srv = ThreadingHTTPServer(("0.0.0.0", SERVER_PORT), Handler)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

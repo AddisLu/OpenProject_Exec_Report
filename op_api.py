@@ -705,8 +705,9 @@ def _normalize_project(raw):
     # type: (Dict[str, Any]) -> Dict[str, Any]
     """將 project HAL+JSON 正規化：保留 id/name/identifier + created_at + custom_fields。
 
-    OpenProject v3 的專案自訂欄位：數值/文字型直接以頂層 customFieldN 純量出現；
-    formattable 型為 {"raw": ...}；link 型在 _links 內（此處不處理）。
+    OpenProject v3 的專案自訂欄位：數值/文字/布林型直接以頂層 customFieldN 純量出現
+    （布林為 True/False，因 bool 是 int 子類故一併擷取）；formattable 型為 {"raw": ...}；
+    清單/enum 型（如專案類別）在 _links 內以 {href,title} 呈現，於下方 _links 迴圈處理。
     """
     created = str(raw.get("createdAt") or raw.get("created_at") or raw.get("createdOn") or "")
     if created and "T" in created:
@@ -721,12 +722,33 @@ def _normalize_project(raw):
                 custom_fields[k] = v.get("raw")
         elif isinstance(v, (int, float, str)) or v is None:
             custom_fields[k] = v
+    # 清單/enum/單選 型自訂欄位：值在 _links.customFieldN（單值 {title}；多值 [ {title},... ]）
+    links = raw.get("_links", {}) or {}
+    for k, v in links.items():
+        if not k.startswith("customField") or k in custom_fields:
+            continue
+        if isinstance(v, list):
+            titles = [_sanitize_surrogates(x.get("title") or "") for x in v
+                      if isinstance(x, dict) and x.get("title")]
+            if titles:
+                custom_fields[k] = "、".join(titles)
+        elif isinstance(v, dict):
+            title = _href_title(links, k)
+            if title:
+                custom_fields[k] = title
+    # 專案狀態（OpenProject project status）：_links.status = {href:.../project_statuses/<code>, title:<譯名>}
+    st = links.get("status") or {}
+    status_title = _sanitize_surrogates(st.get("title") or "")
+    status_href = st.get("href") or ""
+    status_code = status_href.rsplit("/", 1)[-1] if status_href else ""
     return {
         "id": raw.get("id"),
         "name": _sanitize_surrogates(raw.get("name", "") or ""),
         "identifier": raw.get("identifier", ""),
         "created_at": created,
         "custom_fields": custom_fields,
+        "status": status_title,      # 例：進度良好 / 已中止 / 已完成
+        "status_code": status_code,  # 例：on_track / discontinued / finished
     }
 
 
@@ -887,12 +909,15 @@ _DEMO_USERS = [
 ]
 
 # 專案跨越多個年份與效益值，讓「專案完成率（逐年）」與「效益完成率（逐月）」在 DEMO 有意義
+# custom_fields（DEMO）：customField1=產出效益(省錢)、customField2=人力節省(省人)、
+#   customField9=e-project(布林)、customField10=專案類別(清單)。刻意讓四類（兩者/省錢/省人/其他）
+#   與多個類別、部分 e-project 都出現，供圓餅圖 / 勾選 / 分頁測試。
 _DEMO_PROJECTS = [
-    {"id": 101, "name": "ERP 升級專案",   "identifier": "erp-upgrade",    "created_at": "2024-02-10", "custom_fields": {"customField1": 1200}},
-    {"id": 102, "name": "官網改版",        "identifier": "website-revamp", "created_at": "2025-06-01", "custom_fields": {"customField1": 800}},
-    {"id": 103, "name": "資安強化計畫",    "identifier": "security-plan",  "created_at": "2025-01-15", "custom_fields": {"customField1": 1500}},
-    {"id": 104, "name": "行動 App 開發",   "identifier": "mobile-app",     "created_at": "2026-03-01", "custom_fields": {"customField1": 2000}},
-    {"id": 105, "name": "資料倉儲整併",    "identifier": "dw-merge",       "created_at": "2024-09-20", "custom_fields": {"customField1": 600}},
+    {"id": 101, "name": "ERP 升級專案",   "identifier": "erp-upgrade",    "created_at": "2024-02-10", "custom_fields": {"customField1": 1200, "customField2": 30, "customField9": True,  "customField10": "系統建置"}},
+    {"id": 102, "name": "官網改版",        "identifier": "website-revamp", "created_at": "2025-06-01", "custom_fields": {"customField1": 800,  "customField2": 0,  "customField9": True,  "customField10": "流程優化"}},
+    {"id": 103, "name": "資安強化計畫",    "identifier": "security-plan",  "created_at": "2025-01-15", "custom_fields": {"customField1": 0,    "customField2": 45, "customField9": False, "customField10": "資安"}},
+    {"id": 104, "name": "行動 App 開發",   "identifier": "mobile-app",     "created_at": "2026-03-01", "custom_fields": {"customField1": 2000, "customField2": 60, "customField9": True,  "customField10": "AI自動化"}},
+    {"id": 105, "name": "資料倉儲整併",    "identifier": "dw-merge",       "created_at": "2024-09-20", "custom_fields": {"customField1": 0,    "customField2": 0,  "customField9": False, "customField10": "流程優化"}},
 ]
 
 # DEMO：各部門（Group）成員各異，且部分重疊，用來驗證多群組聯集去重

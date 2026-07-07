@@ -4,6 +4,9 @@
     "benefit_field_id": "customField3",
     "benefit_dept_codes": "DAMAC0",
     "dept_field_id": "customField8",
+    "manpower_field_id": "customField13",
+    "eproject_field_id": "customField11",
+    "category_field_id": "customField12",
     "benefit_targets": {
         "2026": {
             "1": 5800000.0,
@@ -20,10 +23,11 @@
             "12": 72820000.0
         }
     },
-    "op_base_url": "http://192.168.72.2/openproject",
-    "op_api_key": "8bf3fdac25a6031ce44da9ae50858077141eb08ce9f39938287c72ba8b9fc2d3",
+    "op_base_url": "http://your-openproject-host/openproject",
+    "op_api_key": "PUT-YOUR-OPENPROJECT-API-KEY-HERE",
     "project_done_threshold": 80.0,
     "anchor_rule": "latest_due",
+    "excluded_project_statuses": "discontinued,已中止,已終止",
     "dept_to_division": {
         "DAMA00": "DAMA",
         "DAMAA0": "DAMA",
@@ -32,14 +36,7 @@
         "DAMAD0": "DAMA",
         "DAMAE0": "DAMA",
         "DAMC0": "DAMC",
-        "DAMCC0": "DAMC",
-        "MAMA00": "DAMA",
-        "MAMAB0": "DAMA",
-        "MAMAD0": "DAMA",
-        "MAMADA": "DAMA",
-        "MAMAE0": "DAMA",
-        "MAMC0": "DAMA",
-        "MAMCC0": "DAMA"
+        "DAMCC0": "DAMC"
     },
     "division_to_center": {
         "DAMA": "DA",
